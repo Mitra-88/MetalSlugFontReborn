@@ -97,3 +97,4 @@ Bring to Front, Send to Back and Delete.
 
 - `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) undo and redo every edit, up to 30 steps.
 - `Ctrl+S` or Save Image exports the visible composition, cropped to its content, using the main window's compression and scale settings. Closing with unsaved edits asks for confirmation first.
+- Overlapping visible characters export in draw order from back to front with standard source-over alpha blending. Partial opacity and semi-transparent pixels blend over lower layers, and the saved PNG preserves the resulting alpha channel.

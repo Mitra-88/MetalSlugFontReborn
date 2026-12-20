@@ -174,7 +174,7 @@ def test_replace_with_string_advances_by_scaled_width(qapp, tmp_path):
     item = dialog.items[0]
     item.scale_pct = 200
     dialog._replace_with_string(item, ["a", "b"])
-    replacements = dialog.items[-2:]
+    replacements = [i for i in dialog.items if not i.layout_anchored]
     assert [i.char for i in replacements] == ["a", "b"]
     rendered_width = render_character(replacements[0].sprite, 200, 0).width
     assert (
@@ -3472,23 +3472,32 @@ def test_dispatcher_ignores_results_after_shutdown(qapp, tmp_path):
 
 
 def test_ctrl_shift_z_redo_shortcut(qapp, tmp_path):
-    from PySide6.QtGui import QKeySequence, QShortcut
+    import platform
+
+    from PySide6.QtGui import QKeySequence
+    from PySide6.QtTest import QTest
 
     dialog = make_dialog(tmp_path)
     try:
+        dialog.show()
+        qapp.processEvents()
         item = dialog.items[0]
         item.setSelected(True)
         dialog.opacity_spin.setValue(40)
         dialog._undo()
         assert item.opacity == 100
-        shortcuts = [
-            shortcut
-            for shortcut in dialog.findChildren(QShortcut)
-            if shortcut.key() == QKeySequence("Ctrl+Shift+Z")
-        ]
-        assert shortcuts
-        shortcuts[0].activated.emit()
-        assert item.opacity == 40
+        bindings = (
+            [QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")]
+            if platform.system() == "Windows"
+            else [QKeySequence(QKeySequence.StandardKey.Redo)]
+        )
+        for binding in bindings:
+            if item.opacity == 40:
+                dialog._undo()
+            assert item.opacity == 100
+            QTest.keySequence(dialog, binding)
+            qapp.processEvents()
+            assert item.opacity == 40
     finally:
         dialog._dirty = False
         dialog.close()
@@ -3548,6 +3557,824 @@ def test_reset_selection_property_applies_to_selection(qapp, tmp_path):
         assert a.rotation == 45 and b.rotation == 45
         dialog._reset_selection_property("rotation")
         assert a.rotation == 0 and b.rotation == 0
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_rotation_quality_change_clears_all_cached_angles(qapp, tmp_path):
+    from editor import QUALITY_NEAREST_ROTATION as QUALITY_NEAREST
+    from editor import QUALITY_ROTSPRITE, render_character
+
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        item.set_rotation_centered(45)
+        item.rotation_quality = QUALITY_ROTSPRITE
+        item.update_pixmap()
+        item.set_rotation_centered(90)
+        dialog.rotation_quality.setCurrentText(QUALITY_NEAREST)
+        item.set_rotation_centered(45)
+        expected = render_character(
+            item.sprite, item.scale_pct, 45, QUALITY_NEAREST
+        )
+        assert item._pix_cache[item._cache_key()].tobytes() == expected.tobytes()
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_stale_quality_render_rejected_by_requested_angle(qapp, tmp_path):
+    from editor import QUALITY_NEAREST_ROTATION as QUALITY_NEAREST
+    from editor import QUALITY_ROTSPRITE, render_character
+
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        key = (100, 17, 100, 100, False, False, 100, 0, 100, 100, 100)
+        item.rotation = 90
+        item.rotation_quality = QUALITY_NEAREST
+        rendered = render_character(item.sprite, 100, 17, QUALITY_ROTSPRITE)
+        item.apply_rendered(item.sprite, key, rendered, QUALITY_ROTSPRITE)
+        assert key not in item._pix_cache
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_stale_snap_start_cannot_move_items_after_drag(qapp, tmp_path):
+    from PySide6.QtCore import QPointF
+
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        dialog._on_drag_started()
+        item.setPos(item.pos() + QPointF(5, 0))
+        dialog._on_drag_finished()
+        assert not dialog.scene._snap_start
+
+        class _Event:
+            def scenePos(self):
+                return QPointF(0, 0)
+
+            def accept(self):
+                pass
+
+        dialog.scene._start_marquee(_Event())
+        dialog.scene.cancel_marquee()
+        before = QPointF(item.pos())
+        dialog.scene._apply_object_snap(
+            Qt.KeyboardModifier.NoModifier, QPointF(11, 7)
+        )
+        assert item.pos() == before
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_collapsible_groups_skip_combo_popups_and_refit_panel(qapp, tmp_path):
+    from PySide6.QtWidgets import QApplication
+
+    dialog = make_dialog(tmp_path)
+    try:
+        dialog.show()
+        qapp.processEvents()
+        before = dialog.panel_scroll.minimumWidth()
+        dialog.global_group.setChecked(True)
+        qapp.processEvents()
+        assert QApplication.activePopupWidget() is None
+        assert dialog.panel_scroll.minimumWidth() > before
+        content_width = dialog.panel_scroll.widget().sizeHint().width()
+        assert dialog.panel_scroll.minimumWidth() >= content_width
+        assert dialog.panel_scroll.viewport().width() >= content_width
+        for group in (dialog.global_group, dialog.character_group):
+            group.setChecked(False)
+            qapp.processEvents()
+            assert QApplication.activePopupWidget() is None
+            group.setChecked(True)
+            qapp.processEvents()
+            assert QApplication.activePopupWidget() is None
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_layout_rerun_uses_current_font_color_glyph_sizes(qapp, tmp_path):
+    from image_generation import (
+        create_character_image,
+        get_font_colors,
+        get_font_paths,
+        layout_characters,
+    )
+
+    font = 2
+    colors = get_font_colors(font)
+    pair = None
+    for first_color in colors:
+        for second_color in colors:
+            if first_color == second_color:
+                continue
+            first_size = create_character_image(
+                "1", get_font_paths(font, first_color)
+            ).size
+            second_size = create_character_image(
+                "1", get_font_paths(font, second_color)
+            ).size
+            if first_size != second_size:
+                pair = (first_color, second_color)
+                break
+        if pair is not None:
+            break
+    assert pair is not None
+    first_color, second_color = pair
+    params = make_params(tmp_path)
+    params["font"] = font
+    params["color"] = first_color
+    params["text"] = "11"
+    dialog = AdvancedEditorDialog(None, params, get_font_charset(font))
+    dialog._prompt_save_location = lambda: None
+    for item in dialog.items:
+        item._dispatcher = None
+    try:
+        dialog.font_color_combo.setCurrentText(second_color)
+        dialog.letter_spacing_spin.setValue(10)
+        placements, canvas = layout_characters(
+            "11", get_font_paths(font, second_color), letter_spacing=10
+        )
+        assert dialog.items[1].base_x == placements[1][2]
+        assert tuple(dialog.canvas_size) == canvas
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_single_character_replacement_updates_layout_metrics(
+    qapp, tmp_path, monkeypatch
+):
+    import editor as editor_module
+    from image_generation import get_font_paths, layout_characters
+
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        monkeypatch.setattr(
+            editor_module.QInputDialog,
+            "getText",
+            lambda *args, **kwargs: ("i", True),
+        )
+        monkeypatch.setattr(dialog, "_confirm_replace", lambda old, new: True)
+        dialog._edit_character(item)
+        assert item.char == "i"
+        dialog.letter_spacing_spin.setValue(10)
+        placements, canvas = layout_characters(
+            "iI!", get_font_paths(1, "Blue"), letter_spacing=10
+        )
+        assert [entry.char for entry in dialog.items] == [
+            placement[0] for placement in placements
+        ]
+        assert dialog.items[1].base_x == placements[1][2]
+        assert tuple(dialog.canvas_size) == canvas
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_rotation_drag_normalizes_branch_cut(qapp, tmp_path):
+    import math
+
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        box = dialog.scene.transform_box
+        box.refresh()
+        rect = box._rect_item.rect()
+        center = rect.center()
+        radius = rect.width()
+        start = center + QPointF(
+            radius * math.cos(math.radians(170)),
+            radius * math.sin(math.radians(170)),
+        )
+        end = center + QPointF(
+            radius * math.cos(math.radians(190)),
+            radius * math.sin(math.radians(190)),
+        )
+        box.start("rotate", "se", start)
+        box._update_rotation(end, Qt.KeyboardModifier.NoModifier)
+        assert abs(item.rotation - 20) <= 1
+        box._gesture = None
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_multi_stretch_limits_swapped_axes_independently(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        a, b = dialog.items[0], dialog.items[1]
+        b.rotation = 90
+        b.stretch_x = 390
+        b.stretch_y = 100
+        b.update_pixmap()
+        a.setSelected(True)
+        b.setSelected(True)
+        box = dialog.scene.transform_box
+        box.refresh()
+        union = box._rect_item.rect()
+        box.start("stretch", "e", QPointF(union.right(), union.center().y()))
+        box.update(
+            QPointF(union.left() + union.width() * 2, union.center().y()),
+            Qt.KeyboardModifier.NoModifier,
+        )
+        box.commit()
+        assert abs(a.stretch_x - 200) <= 1
+        assert abs(b.stretch_y - 200) <= 1
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_rotated_item_keeps_pivot_in_multi_stretch(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        a, b = dialog.items[0], dialog.items[1]
+        b.rotation = 45
+        b.update_pixmap()
+        a.setSelected(True)
+        b.setSelected(True)
+        box = dialog.scene.transform_box
+        box.refresh()
+        union = box._rect_item.rect()
+        before = dialog.scene._item_scene_rect(b)
+        box.start("stretch", "w", QPointF(union.left(), union.center().y()))
+        box.update(
+            QPointF(union.left() - union.width() * 1.5, union.center().y()),
+            Qt.KeyboardModifier.NoModifier,
+        )
+        box.commit()
+        after = dialog.scene._item_scene_rect(b)
+        assert before.right() == union.right()
+        assert abs(after.right() - union.right()) <= 1
+        assert after.width() > before.width()
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_grid_snap_leaves_aligned_box_still(qapp, tmp_path):
+    from editor import SnapEngine
+
+    engine = SnapEngine()
+    engine.set_statics([], 1000, 1000)
+    dx, dy, _guides = engine.find_snap(QRectF(20, 100, 12, 10), 8, 10)
+    assert (dx, dy) == (0, 0)
+
+
+def test_rotated_scale_positions_are_exact_before_render(qapp, tmp_path):
+    from editor import render_character
+
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        item.set_rotation_centered(30)
+        item._pix_cache.clear()
+        item.update_pixmap()
+        item._dispatcher = _RecordingDispatcher()
+        dialog._apply_char_property("scale_pct", 400)
+        assert item._pending_center is not None
+        rendered = render_character(item.sprite, 400, 30, item.rotation_quality)
+        assert dialog._item_size(item)[0] == rendered.size
+        dx, dy = item.dx, item.dy
+        after_state = dialog.undo_stack._undo[-1][1][0][item]
+        assert (after_state[0], after_state[1]) == (dx, dy)
+        assert dialog.export_image()
+        assert dialog._exported_signature == dialog._capture_all()
+        item.apply_rendered(item.sprite, item._cache_key(), rendered)
+        assert (item.dx, item.dy) == (dx, dy)
+        assert dialog._exported_signature == dialog._capture_all()
+        assert not dialog._dirty
+        dialog._undo()
+        dialog._redo()
+        assert (item.dx, item.dy) == (dx, dy)
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_export_flushes_pending_slider_debounce(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        dialog.scale_slider.setValue(150)
+        assert item.scale_pct == 100
+        assert dialog._debounced_properties
+        assert dialog.export_image()
+        assert item.scale_pct == 150
+        assert not dialog._debounced_properties
+        assert not dialog._dirty
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_duplicate_and_delete_flush_pending_slider_debounce(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        dialog.scale_slider.setValue(150)
+        dialog._duplicate_selection()
+        duplicate = dialog.items[-1]
+        assert item.scale_pct == 150
+        assert duplicate.scale_pct == 150
+        dialog.scene.clearSelection()
+        item.setSelected(True)
+        dialog.scale_slider.setValue(180)
+        dialog._delete_selected()
+        assert item.scale_pct == 180
+        assert not item.isVisible()
+        assert not dialog._debounced_properties
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_zoom_entry_commits_invalid_text_on_enter(qapp, tmp_path):
+    from PySide6.QtTest import QTest
+
+    from editor import ZOOM_SCALES
+
+    dialog = make_dialog(tmp_path)
+    try:
+        dialog.show()
+        qapp.processEvents()
+        entry = dialog.zoom_entry
+        entry.setText("7000")
+        QTest.keyClick(entry, Qt.Key_Return)
+        qapp.processEvents()
+        assert dialog.view.transform().m11() == ZOOM_SCALES[-1]
+        assert entry.text() == str(round(ZOOM_SCALES[-1] * 100))
+        entry.setText("nonsense")
+        QTest.keyClick(entry, Qt.Key_Return)
+        qapp.processEvents()
+        assert entry.text() == str(round(ZOOM_SCALES[-1] * 100))
+        entry.setFocus()
+        qapp.processEvents()
+        entry.setText("50")
+        dialog.help_btn.setFocus()
+        qapp.processEvents()
+        assert dialog.view.transform().m11() == ZOOM_SCALES[11]
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_discard_confirmation_flushes_pending_debounce(
+    qapp, tmp_path, monkeypatch
+):
+    import editor as editor_module
+
+    dialog = make_dialog(tmp_path)
+    item = dialog.items[0]
+    item.setSelected(True)
+    dialog.scale_slider.setValue(150)
+    choices = []
+    buttons = {}
+
+    class _Box:
+        ButtonRole = editor_module.QMessageBox.ButtonRole
+
+        def __init__(self, parent):
+            buttons.clear()
+            self.clicked = None
+
+        def setWindowTitle(self, title):
+            pass
+
+        def setText(self, text):
+            pass
+
+        def addButton(self, label, role):
+            button = object()
+            buttons[role] = button
+            return button
+
+        def setDefaultButton(self, button):
+            pass
+
+        def exec(self):
+            self.clicked = buttons[choices[0]]
+
+        def clickedButton(self):
+            return self.clicked
+
+    monkeypatch.setattr(editor_module, "QMessageBox", _Box)
+    try:
+        choices.append(_Box.ButtonRole.RejectRole)
+        assert not dialog._confirm_discard()
+        assert item.scale_pct == 150
+        assert dialog._dirty
+        assert not dialog._debounced_properties
+        choices[0] = _Box.ButtonRole.DestructiveRole
+        assert dialog._confirm_discard()
+        assert not dialog._dirty
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_slider_gesture_blocks_export(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        dialog.items[0].setSelected(True)
+        dialog._begin_slider_undo()
+        assert dialog._in_slider_gesture()
+        assert not dialog.export_image()
+        assert not list(tmp_path.iterdir())
+        dialog._end_slider_undo()
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_modifier_click_keeps_transform_box(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        box = dialog.scene.transform_box
+        box.refresh()
+
+        class _Event:
+            def __init__(self, modifiers=Qt.KeyboardModifier.NoModifier):
+                self._modifiers = modifiers
+
+            def scenePos(self):
+                return QPointF(400, 400)
+
+            def modifiers(self):
+                return self._modifiers
+
+            def accept(self):
+                pass
+
+        class _Press(_Event):
+            def button(self):
+                return Qt.MouseButton.LeftButton
+
+        dialog.scene._start_marquee(_Press())
+        assert not box._rect_item.isVisible()
+        dialog.scene._finish_marquee(_Event(Qt.KeyboardModifier.ShiftModifier))
+        assert box._rect_item.isVisible()
+        assert item.isSelected()
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_stale_guide_lines_hide_when_count_drops(qapp, tmp_path):
+    from editor import GuideStyle
+
+    dialog = make_dialog(tmp_path)
+    try:
+        scene = dialog.scene
+        scene._render_guides(
+            [
+                (True, 10.0, GuideStyle.EDGE),
+                (False, 20.0, GuideStyle.EDGE),
+            ]
+        )
+        assert all(line.isVisible() for line in scene._guide_pool[:2])
+        scene._render_guides([(True, 10.0, GuideStyle.EDGE)])
+        assert scene._guide_pool[0].isVisible()
+        assert not scene._guide_pool[1].isVisible()
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_appearance_spins_start_at_default(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        for attr in ("brightness", "saturation", "contrast"):
+            assert getattr(dialog, f"{attr}_slider").value() == 100
+            assert getattr(dialog, f"{attr}_spin").value() == 100
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_apply_state_places_pending_appearance_immediately(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        item._hue_cache.clear()
+        item._dispatcher = _RecordingDispatcher()
+        state = list(item.capture_state())
+        state[0] = 50
+        state[17] = 150
+        item.apply_state(tuple(state))
+        assert item.dx == 50
+        assert item.pos().x() == item.base_x + 50
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_low_zoom_handle_hit_picks_nearest_handle(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        box = dialog.scene.transform_box
+        dialog.view.zoom_to(1 / 8)
+        box.refresh()
+        rect = box._rect_item.rect()
+        se_center = box._anchor_scene(rect, "se", rect.center(), box._angle())
+        assert box.hit(se_center) == ("scale", "se")
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_stretch_snap_skips_fixed_axis(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        item.stretch_x = 97
+        item.update_pixmap()
+        box = dialog.scene.transform_box
+        box.refresh()
+        rect = box._rect_item.rect()
+        box.start("stretch", "n", QPointF(rect.center().x(), rect.top()))
+        box.update(
+            QPointF(rect.center().x(), rect.top() - 15),
+            Qt.KeyboardModifier.NoModifier,
+        )
+        box.commit()
+        assert item.stretch_x == 97
+        assert item.stretch_y > 100
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_replace_with_string_keeps_equal_z_stacking_order(qapp, tmp_path):
+    from editor import CharItem
+
+    dialog = make_dialog(tmp_path)
+    try:
+        dialog._replace_with_string(dialog.items[0], ["X", "Y"])
+        assert [item.char for item in dialog.items] == ["H", "X", "Y", "I", "!"]
+        visible = [item.char for item in dialog.items if item.isVisible()]
+        assert visible == ["X", "Y", "I", "!"]
+        scene_order = [
+            item.char
+            for item in dialog.scene.items()
+            if isinstance(item, CharItem) and item.isVisible()
+        ]
+        assert scene_order == ["!", "I", "Y", "X"]
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_export_png_respects_z_order_crop_and_scale(qapp, tmp_path, monkeypatch):
+    from PIL import Image
+
+    import editor as editor_module
+    from image_generation import get_font_charset
+
+    sprites = {
+        "a": Image.new("RGBA", (4, 4), (255, 0, 0, 255)),
+        "b": Image.new("RGBA", (4, 4), (0, 0, 255, 255)),
+    }
+    monkeypatch.setattr(
+        editor_module,
+        "create_character_image",
+        lambda char, _paths: sprites[char],
+    )
+    params = make_params(tmp_path)
+    params["text"] = "ab"
+    dialog = AdvancedEditorDialog(None, params, get_font_charset(1))
+    dialog._prompt_save_location = lambda: None
+    for item in dialog.items:
+        item._dispatcher = None
+    try:
+        first, second = dialog.items
+        second.dx = -2
+        second.dy = 0
+        second.setZValue(1)
+        second._place()
+        before = set(tmp_path.glob("*.png"))
+        assert dialog.export_image() is True
+        created = set(tmp_path.glob("*.png")) - before
+        assert len(created) == 1
+        with Image.open(next(iter(created))) as saved:
+            image = saved.convert("RGBA")
+        assert image.size == (6, 4)
+        assert image.getpixel((0, 0)) == (255, 0, 0, 255)
+        assert image.getpixel((2, 0)) == (0, 0, 255, 255)
+        assert image.getpixel((5, 0)) == (0, 0, 255, 255)
+
+        before = set(tmp_path.glob("*.png"))
+        dialog.params["scale"] = 2
+        assert dialog.export_image() is True
+        created = set(tmp_path.glob("*.png")) - before
+        assert len(created) == 1
+        with Image.open(next(iter(created))) as saved:
+            scaled = saved.convert("RGBA")
+        assert scaled.size == (12, 8)
+        assert scaled.getpixel((0, 0)) == (255, 0, 0, 255)
+        assert scaled.getpixel((3, 7)) == (255, 0, 0, 255)
+        assert scaled.getpixel((4, 4)) == (0, 0, 255, 255)
+        assert scaled.getpixel((11, 7)) == (0, 0, 255, 255)
+        assert first.base_x == 0
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_export_crops_transparent_sprite_margins(qapp, tmp_path, monkeypatch):
+    from PIL import Image
+
+    import editor as editor_module
+    from image_generation import get_font_charset
+
+    padded = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
+    for y in range(1, 3):
+        for x in range(1, 3):
+            padded.putpixel((x, y), (0, 255, 0, 255))
+    monkeypatch.setattr(
+        editor_module,
+        "create_character_image",
+        lambda _char, _paths: padded,
+    )
+    params = make_params(tmp_path)
+    params["text"] = "a"
+    dialog = AdvancedEditorDialog(None, params, get_font_charset(1))
+    dialog._prompt_save_location = lambda: None
+    for item in dialog.items:
+        item._dispatcher = None
+    try:
+        assert dialog.export_image()
+        saved = list(tmp_path.glob("*.png"))
+        assert len(saved) == 1
+        with Image.open(saved[0]) as image:
+            assert image.size == (2, 2)
+            assert image.convert("RGBA").getpixel((0, 0)) == (0, 255, 0, 255)
+            assert image.convert("RGBA").getpixel((1, 1)) == (0, 255, 0, 255)
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_editor_export_composites_partial_alpha_source_over(
+    qapp, tmp_path, monkeypatch
+):
+    from PIL import Image
+
+    import editor as editor_module
+    from image_generation import get_font_charset
+
+    bottom = Image.new("RGBA", (3, 1))
+    bottom.putpixel((0, 0), (10, 20, 30, 255))
+    bottom.putpixel((1, 0), (0, 0, 0, 0))
+    bottom.putpixel((2, 0), (10, 20, 30, 128))
+    top = Image.new("RGBA", (3, 1), (200, 100, 50, 128))
+    sprites = {"a": bottom, "b": top}
+    monkeypatch.setattr(
+        editor_module,
+        "create_character_image",
+        lambda char, _paths: sprites[char],
+    )
+    params = make_params(tmp_path)
+    params["text"] = "ab"
+    dialog = AdvancedEditorDialog(None, params, get_font_charset(1))
+    dialog._prompt_save_location = lambda: None
+    for item in dialog.items:
+        item._dispatcher = None
+    try:
+        first, second = dialog.items
+        second.dx = -3
+        second.setZValue(1)
+        second._place()
+        before = set(tmp_path.glob("*.png"))
+        assert dialog.export_image() is True
+        created = set(tmp_path.glob("*.png")) - before
+        assert len(created) == 1
+        with Image.open(next(iter(created))) as saved:
+            image = saved.convert("RGBA")
+        assert image.size == (3, 1)
+        assert image.getpixel((0, 0)) == (105, 60, 40, 255)
+        assert image.getpixel((1, 0)) == (200, 100, 50, 128)
+        assert image.getpixel((2, 0)) == (137, 73, 43, 192)
+        assert first.zValue() < second.zValue()
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_editor_export_failure_cleans_part_and_reports(qapp, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from PIL import Image
+
+    import editor as editor_module
+
+    dialog = make_dialog(tmp_path)
+    errors = []
+    monkeypatch.setattr(
+        editor_module.QMessageBox,
+        "critical",
+        lambda *args: errors.append(args),
+    )
+
+    def fail_save(_self, fp, *_args, **_kwargs):
+        Path(fp).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Image.Image, "save", fail_save)
+    try:
+        assert dialog.export_image() is False
+        assert errors and "disk full" in errors[0][2]
+        assert not list(tmp_path.glob("*.part*"))
+        assert not list(tmp_path.glob("*.png"))
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_snap_engine_covers_edge_center_canvas_spacing_and_threshold():
+    from editor import GuideStyle, SnapEngine
+
+    edge = SnapEngine()
+    edge.set_statics([(1, QRectF(100, 100, 10, 10))], 1000, 200)
+    dx, _dy, guides = edge.find_snap(QRectF(94, 20, 4, 10), 8, 0)
+    assert dx == 2
+    assert (True, 100.0, GuideStyle.EDGE) in guides
+
+    center = SnapEngine()
+    center.set_statics([(1, QRectF(100, 100, 10, 10))], 1000, 200)
+    dx, _dy, guides = center.find_snap(QRectF(90, 20, 30, 10), 8, 0)
+    assert dx == 0
+    assert (True, 105.0, GuideStyle.CENTER) in guides
+
+    canvas = SnapEngine()
+    canvas.set_statics([], 100, 80)
+    dx, _dy, guides = canvas.find_snap(QRectF(97, 20, 10, 10), 8, 0)
+    assert dx == 3
+    assert (True, 100.0, GuideStyle.EDGE) in guides
+
+    spacing = SnapEngine()
+    spacing.set_statics(
+        [(1, QRectF(0, 0, 10, 10)), (2, QRectF(60, 0, 10, 10))],
+        1000,
+        200,
+    )
+    dx, _dy, guides = spacing.find_snap(QRectF(25, 0, 20, 10), 8, 0)
+    assert dx == 0
+    assert [g for g in guides if g[0] is True] == [
+        (True, 10.0, GuideStyle.SPACING),
+        (True, 60.0, GuideStyle.SPACING),
+    ]
+
+    outside = SnapEngine()
+    outside.set_statics([(1, QRectF(100, 100, 10, 10))], 1000, 200)
+    dx, _dy, guides = outside.find_snap(QRectF(130, 20, 10, 10), 8, 0)
+    assert dx == 0
+    assert not [g for g in guides if g[0] is True]
+
+
+def test_edit_character_rejects_unsupported_without_changing_item(
+    qapp, tmp_path, monkeypatch
+):
+    import editor as editor_module
+
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        warnings = []
+        monkeypatch.setattr(
+            editor_module.QInputDialog,
+            "getText",
+            lambda *_args, **_kwargs: ("@", True),
+        )
+        monkeypatch.setattr(
+            dialog,
+            "_warn_unsupported_characters",
+            lambda chars: warnings.append(chars),
+        )
+        dialog._edit_character(item)
+        assert item.char == "H"
+        assert warnings == [["@"]]
+        assert not dialog.undo_stack.can_undo()
     finally:
         dialog._dirty = False
         dialog.close()

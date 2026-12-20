@@ -581,6 +581,11 @@ def _rotate_native(image, angle, quality, force_rotsprite=False):
     )
 
 
+def rotated_size(width, height, angle):
+    out_w, out_h, _ = _rotation_geometry(width, height, _wrap_angle(angle))
+    return out_w, out_h
+
+
 def rotate(image, angle, quality=QUALITY_ROTSPRITE, force_rotsprite=False):
     if quality not in (QUALITY_ROTSPRITE, QUALITY_NEAREST):
         raise ValueError(f"unknown rotation quality: {quality!r}")

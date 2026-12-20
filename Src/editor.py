@@ -14,7 +14,6 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QIcon,
-    QIntValidator,
     QKeySequence,
     QPainter,
     QPainterPath,
@@ -65,7 +64,7 @@ from image_generation import (
     layout_characters,
 )
 from rotsprite import QUALITY_NEAREST as QUALITY_NEAREST_ROTATION
-from rotsprite import QUALITY_ROTSPRITE
+from rotsprite import QUALITY_ROTSPRITE, rotated_size
 from rotsprite import rotate as rotsprite_rotate
 from system_info import readable_size
 from ui_common import load_config, open_supported_characters, save_config
@@ -377,8 +376,6 @@ class SnapEngine:
         for edge in self._moving_edges(box, horizontal):
             snapped = round(edge / grid) * grid
             delta = snapped - edge
-            if delta == 0:
-                continue
             if best is None or abs(delta) < abs(best.delta):
                 best = _SnapCandidate(delta, snapped, [])
         return [best] if best is not None else []
@@ -481,6 +478,17 @@ def unrotated_render_size(sprite, scale_pct, stretch_x, stretch_y):
         max(1, int(sprite.width * factor_x)),
         max(1, int(sprite.height * factor_y)),
     )
+
+
+def _render_size(sprite, scale_pct, rotation, stretch_x, stretch_y):
+    width, height = unrotated_render_size(sprite, scale_pct, stretch_x, stretch_y)
+    if rotation % 90 == 0:
+        if rotation % 360 == 0:
+            return width, height
+        if rotation % 180:
+            width, height = height, width
+        return width + 1, height + 1
+    return rotated_size(width, height, rotation)
 
 
 def render_job(sprite, key, quality):
@@ -675,6 +683,7 @@ class CharItem(QGraphicsPixmapItem):
         self.setZValue(z_value)
         self.setVisible(visible)
         self.update_pixmap()
+        self._place()
 
     def set_rotation_centered(self, rotation):
         if (
@@ -693,8 +702,13 @@ class CharItem(QGraphicsPixmapItem):
         self._pending_center = QPointF(center_x, center_y)
         self._pending_origin = None
         self.update_pixmap()
-        width = self.pixmap().width()
-        height = self.pixmap().height()
+        width, height = _render_size(
+            self.sprite,
+            self.scale_pct,
+            self.rotation,
+            self.stretch_x,
+            self.stretch_y,
+        )
         self.dx = round(center_x - width / 2 - self.base_x)
         self.dy = round(center_y - height / 2 - self.base_y)
         if self._pending_center is None:
@@ -878,7 +892,7 @@ class CharItem(QGraphicsPixmapItem):
         if (
             quality is not None
             and quality != self.rotation_quality
-            and self.rotation % 90
+            and key[1] % 90
         ):
             return
         if len(self._pix_cache) >= PIX_CACHE_MAX_ENTRIES:
@@ -971,20 +985,7 @@ class CharItem(QGraphicsPixmapItem):
 
 def _state_size(item, state):
     scale = state[2] or CHAR_SCALE_DEFAULT
-    rotation = state[3]
-    if rotation % 90 == 0:
-        w, h = unrotated_render_size(item.sprite, scale, state[8], state[9])
-        if rotation % 360 == 0:
-            return w, h
-        if rotation % 180:
-            w, h = h, w
-        return w + 1, h + 1
-    cached = item._pix_cache.get(item._cache_key())
-    if cached is not None and scale == item.scale_pct:
-        return cached.size
-    ratio = scale / (item._pixmap_scale or scale)
-    pixmap = item.pixmap()
-    return pixmap.width() * ratio, pixmap.height() * ratio
+    return _render_size(item.sprite, scale, state[3], state[8], state[9])
 
 
 class TransformBox:
@@ -1170,15 +1171,20 @@ class TransformBox:
         center = rect.center()
         angle = self._angle()
         hs = HANDLE_PX / self._zoom() / 2
+        best = None
         for name in self.NAMES:
             anchor = self._anchor_scene(rect, name, center, angle)
-            if (
-                abs(scene_pos.x() - anchor.x()) <= hs
-                and abs(scene_pos.y() - anchor.y()) <= hs
-            ):
-                if name in self.CORNERS:
-                    return "scale", name
-                return "stretch", name
+            dx = abs(scene_pos.x() - anchor.x())
+            dy = abs(scene_pos.y() - anchor.y())
+            if dx <= hs and dy <= hs:
+                distance = dx * dx + dy * dy
+                if best is None or distance < best[0]:
+                    best = (distance, name)
+        if best is not None:
+            name = best[1]
+            if name in self.CORNERS:
+                return "scale", name
+            return "stretch", name
         if self._multi:
             return None
         rs = HANDLE_ROTATE_RING_PX / self._zoom() / 2
@@ -1288,6 +1294,20 @@ class TransformBox:
                 high = min(high, CHAR_SCALE_MAX / value)
         return min(max(factor, low), high)
 
+    def _limit_axis_factor(self, factor, horizontal):
+        low = 0.0
+        high = float("inf")
+        for item, initial in self._gesture["items"].items():
+            swapped = (
+                not self._gesture["angle"]
+                and item.rotation % 360 in (90, 270)
+            )
+            key = "stretch_y" if horizontal == swapped else "stretch_x"
+            value = initial[key]
+            low = max(low, CHAR_SCALE_MIN / value)
+            high = min(high, CHAR_SCALE_MAX / value)
+        return min(max(factor, low), high)
+
     def _update_rotation(self, scene_pos, modifiers):
         gesture = self._gesture
         item = gesture["item"]
@@ -1299,7 +1319,8 @@ class TransformBox:
             )
         )
         a1 = degrees(atan2(scene_pos.y() - center.y(), scene_pos.x() - center.x()))
-        rotation = gesture["rotation"] + a1 - a0
+        delta = (a1 - a0 + 180.0) % 360.0 - 180.0
+        rotation = gesture["rotation"] + delta
         if modifiers & Qt.KeyboardModifier.ShiftModifier:
             rotation = round(rotation / ROTATE_SNAP_STEP) * ROTATE_SNAP_STEP
         item.rotation = int(self._clamp(round(rotation), ROTATION_MIN, ROTATION_MAX))
@@ -1309,8 +1330,11 @@ class TransformBox:
     def _recenter(self):
         item = self._gesture["item"]
         center = self._gesture["rect"].center()
-        item.dx = round(center.x() - item.pixmap().width() / 2 - item.base_x)
-        item.dy = round(center.y() - item.pixmap().height() / 2 - item.base_y)
+        width, height = _render_size(
+            item.sprite, item.scale_pct, item.rotation, item.stretch_x, item.stretch_y
+        )
+        item.dx = round(center.x() - width / 2 - item.base_x)
+        item.dy = round(center.y() - height / 2 - item.base_y)
         item._place()
 
     def _update_scale(self, scene_pos, modifiers):
@@ -1365,8 +1389,8 @@ class TransformBox:
                 factor, "stretch_x", "stretch_y"
             )
         else:
-            factor_x = self._limit_factor(factor_x, "stretch_x")
-            factor_y = self._limit_factor(factor_y, "stretch_y")
+            factor_x = self._limit_axis_factor(factor_x, True)
+            factor_y = self._limit_axis_factor(factor_y, False)
 
         single = len(gesture["items"]) == 1
         pivot_x = pivot_scene.x()
@@ -1383,8 +1407,21 @@ class TransformBox:
             stretch_x = round(initial["stretch_x"] * stretch_factor_x)
             stretch_y = round(initial["stretch_y"] * stretch_factor_y)
             if single and not (modifiers & SNAP_DISABLED_MODIFIER):
-                stretch_x = self._snap_stretch(stretch_x)
-                stretch_y = self._snap_stretch(stretch_y)
+                if uniform and name in self.CORNERS:
+                    snapped_x = self._snap_stretch(stretch_x)
+                    snapped_y = self._snap_stretch(stretch_y)
+                    if (
+                        stretch_factor_x != 1.0
+                        and snapped_x == CHAR_SCALE_DEFAULT
+                        and snapped_y == CHAR_SCALE_DEFAULT
+                    ):
+                        stretch_x = snapped_x
+                        stretch_y = snapped_y
+                else:
+                    if stretch_factor_x != 1.0:
+                        stretch_x = self._snap_stretch(stretch_x)
+                    if stretch_factor_y != 1.0:
+                        stretch_y = self._snap_stretch(stretch_y)
             item.stretch_x = self._clamp(
                 stretch_x, CHAR_SCALE_MIN, CHAR_SCALE_MAX
             )
@@ -1412,11 +1449,18 @@ class TransformBox:
                 scene_center = self._rotate_about(
                     pivot_scene + (center_local - pivot_local), pivot_scene, angle
                 )
+                item_width, item_height = _render_size(
+                    item.sprite,
+                    item.scale_pct,
+                    item.rotation,
+                    item.stretch_x,
+                    item.stretch_y,
+                )
                 item.dx = round(
-                    scene_center.x() - item.pixmap().width() / 2 - item.base_x
+                    scene_center.x() - item_width / 2 - item.base_x
                 )
                 item.dy = round(
-                    scene_center.y() - item.pixmap().height() / 2 - item.base_y
+                    scene_center.y() - item_height / 2 - item.base_y
                 )
             elif swapped or item.rotation % 90 == 0:
                 item_rect = initial["rect"]
@@ -1426,8 +1470,13 @@ class TransformBox:
                 else:
                     effective_x = item.stretch_x / initial["stretch_x"]
                     effective_y = item.stretch_y / initial["stretch_y"]
-                item_width = item.pixmap().width()
-                item_height = item.pixmap().height()
+                item_width, item_height = _render_size(
+                    item.sprite,
+                    item.scale_pct,
+                    item.rotation,
+                    item.stretch_x,
+                    item.stretch_y,
+                )
                 if handle_x == 0.0:
                     right = pivot_x + (
                         item_rect.right() - pivot_x
@@ -1449,13 +1498,44 @@ class TransformBox:
                 item.dx = round(new_left - item.base_x)
                 item.dy = round(new_top - item.base_y)
             else:
-                effective_x = item.stretch_x / initial["stretch_x"]
-                effective_y = item.stretch_y / initial["stretch_y"]
                 item_rect = initial["rect"]
-                new_x = pivot_x + (item_rect.left() - pivot_x) * effective_x
-                new_y = pivot_y + (item_rect.top() - pivot_y) * effective_y
-                item.dx = round(new_x - item.base_x)
-                item.dy = round(new_y - item.base_y)
+                item_width, item_height = _render_size(
+                    item.sprite,
+                    item.scale_pct,
+                    item.rotation,
+                    item.stretch_x,
+                    item.stretch_y,
+                )
+                if handle_x == 0.0:
+                    right = pivot_x + (
+                        item_rect.right() - pivot_x
+                    ) * factor_x
+                    new_left = right - item_width
+                elif handle_x == 1.0:
+                    new_left = pivot_x + (
+                        item_rect.left() - pivot_x
+                    ) * factor_x
+                else:
+                    center_x = pivot_x + (
+                        item_rect.center().x() - pivot_x
+                    ) * factor_x
+                    new_left = center_x - item_width / 2
+                if handle_y == 0.0:
+                    bottom = pivot_y + (
+                        item_rect.bottom() - pivot_y
+                    ) * factor_y
+                    new_top = bottom - item_height
+                elif handle_y == 1.0:
+                    new_top = pivot_y + (
+                        item_rect.top() - pivot_y
+                    ) * factor_y
+                else:
+                    center_y = pivot_y + (
+                        item_rect.center().y() - pivot_y
+                    ) * factor_y
+                    new_top = center_y - item_height / 2
+                item.dx = round(new_left - item.base_x)
+                item.dy = round(new_top - item.base_y)
             item._place()
 
 
@@ -1619,6 +1699,8 @@ class EditorScene(QGraphicsScene):
                 for item in dialog.items:
                     item.setSelected(False)
                 dialog._sync_panel()
+            else:
+                self.transform_box.refresh()
             return
         hit_rect = self._marquee_hit_rect(QRectF(rect))
         hits = [
@@ -1726,6 +1808,7 @@ class EditorScene(QGraphicsScene):
     def end_snap(self):
         self._snap_engine.reset()
         self._hide_guides()
+        self._snap_start = {}
 
     def _item_scene_rect(self, item):
         pixmap = item.pixmap()
@@ -1804,6 +1887,8 @@ class EditorScene(QGraphicsScene):
                 line_item.setLine(scene_rect.left(), coord, scene_rect.right(), coord)
             line_item.setPen(self._guide_pen(style))
             line_item.show()
+        for line_item in self._guide_pool[len(guides):]:
+            line_item.hide()
 
     def _guide_pen(self, style):
         if self._guide_pens is None:
@@ -2085,7 +2170,6 @@ class ZoomEntry(QLineEdit):
         self.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.setToolTip("Zoom level: type a percentage and press Enter.")
         self.setAccessibleName("Zoom level")
-        self.setValidator(QIntValidator(1, round(ZOOM_SCALES[-1] * 100), self))
         self.editingFinished.connect(self._commit)
         self.textChanged.connect(self._sync_width)
         self._last = 1.0
@@ -2226,10 +2310,11 @@ class AdvancedEditorDialog(QDialog):
         self.scene.snapping_enabled = True
         self.view = EditorView(self.scene)
 
+        text = self.params["text"]
         placements, (canvas_w, canvas_h) = layout_characters(
-            self.params["text"],
+            text,
             self.font_paths,
-            char_images=self._char_cache,
+            char_images=self._layout_sprites(text),
             letter_spacing=self.letter_spacing,
             line_spacing=self.line_spacing,
             baseline=self.baseline,
@@ -2356,11 +2441,14 @@ class AdvancedEditorDialog(QDialog):
 
         self._fit_panel(splitter, panel_scroll, panel)
 
-    def _fit_panel(self, splitter, scroll, content):
+    def _panel_min_width(self, scroll, content):
         chrome = scroll.frameWidth() * 2 + self.style().pixelMetric(
             QStyle.PixelMetric.PM_ScrollBarExtent
         )
-        scroll.setMinimumWidth(max(PANEL_WIDTH, content.sizeHint().width() + chrome))
+        return max(PANEL_WIDTH, content.sizeHint().width() + chrome)
+
+    def _fit_panel(self, splitter, scroll, content):
+        scroll.setMinimumWidth(self._panel_min_width(scroll, content))
         share = min(EDITOR_DEFAULT_WIDTH - CANVAS_MIN_WIDTH, scroll.minimumWidth())
         splitter.setSizes([EDITOR_DEFAULT_WIDTH - share, share])
 
@@ -2590,10 +2678,15 @@ without moving or resizing the image.</li>
 
     def _on_group_toggled(self, checked):
         self._set_group_children_visible(self.sender(), checked)
+        scroll = getattr(self, "panel_scroll", None)
+        if scroll is not None:
+            scroll.setMinimumWidth(self._panel_min_width(scroll, scroll.widget()))
 
     @staticmethod
     def _set_group_children_visible(group, visible):
         for child in group.findChildren(QWidget):
+            if child.isWindow():
+                continue
             child.setVisible(visible)
 
     def _build_character_group(self):
@@ -2797,6 +2890,7 @@ without moving or resizing the image.</li>
             slider.setToolTip(tip)
             spin = QSpinBox()
             spin.setRange(APPEARANCE_MIN, APPEARANCE_MAX)
+            spin.setValue(APPEARANCE_DEFAULT)
             spin.setSuffix("%")
             slider.valueChanged.connect(
                 lambda value, attr=attr: self._on_appearance_slider_changed(
@@ -2963,8 +3057,6 @@ without moving or resizing the image.</li>
         undo_sc.activated.connect(self._undo)
         redo_sc = QShortcut(QKeySequence.StandardKey.Redo, self)
         redo_sc.activated.connect(self._redo)
-        redo_alt_sc = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
-        redo_alt_sc.activated.connect(self._redo)
         save_sc = QShortcut(QKeySequence.StandardKey.Save, self)
         save_sc.activated.connect(self.export_image)
         del_sc = QShortcut(QKeySequence.StandardKey.Delete, self.view)
@@ -3063,8 +3155,9 @@ without moving or resizing the image.</li>
         self._sync_panel()
 
     def _duplicate_selection(self):
-        if self._in_canvas_gesture():
+        if self._in_canvas_gesture() or self._in_slider_gesture():
             return
+        self._flush_all_debounced()
         selected = [item for item in self._selected() if item.isVisible()]
         if not selected:
             return
@@ -3126,8 +3219,9 @@ without moving or resizing the image.</li>
         self._sync_panel()
 
     def _delete_selected(self):
-        if self._in_canvas_gesture():
+        if self._in_canvas_gesture() or self._in_slider_gesture():
             return
+        self._flush_all_debounced()
         selected = self._selected()
         if selected:
             self._delete_items(selected)
@@ -3396,20 +3490,14 @@ without moving or resizing the image.</li>
         cached = item._pix_cache.get(item._cache_key())
         if cached is not None:
             return cached.size, True
-        if item.rotation % 90 == 0:
-            w, h = unrotated_render_size(
-                item.sprite, item.scale_pct, item.stretch_x, item.stretch_y
-            )
-            if item.rotation % 360 == 0:
-                return (w, h), True
-            if item.rotation % 180:
-                w, h = h, w
-            return (w + 1, h + 1), True
-        ratio = item.scale_pct / (item._pixmap_scale or item.scale_pct)
-        return (
-            item.pixmap().width() * ratio,
-            item.pixmap().height() * ratio,
-        ), False
+        size = _render_size(
+            item.sprite,
+            item.scale_pct,
+            item.rotation,
+            item.stretch_x,
+            item.stretch_y,
+        )
+        return size, item.rotation % 90 == 0
 
     def _scale_selection(self, items, value):
         baseline = getattr(self, "_slider_undo_before", None) or {}
@@ -3440,7 +3528,7 @@ without moving or resizing the image.</li>
         max_y = max(m[1] + m[3] / 2 for m in models.values())
         cx, cy = (min_x + max_x) / 2, (min_y + max_y) / 2
         for item in items:
-            mx, my, w0, h0, scale0 = models[item]
+            mx, my, _w, _h, scale0 = models[item]
             factor = value / scale0
             new_cx = cx + (mx - cx) * factor
             new_cy = cy + (my - cy) * factor
@@ -3451,7 +3539,7 @@ without moving or resizing the image.</li>
                 item._pending_center = None
                 item._pending_origin = None
             else:
-                w, h = w0 * factor, h0 * factor
+                w, h = size
                 item._pending_center = QPointF(new_cx, new_cy)
                 item._pending_origin = None
             item.dx = round(new_cx - w / 2 - item.base_x)
@@ -3792,6 +3880,7 @@ without moving or resizing the image.</li>
         item_rect = self.scene._item_scene_rect(item)
         x = item_rect.left()
         bottom = item_rect.bottom()
+        insert_at = self.items.index(item) + 1
         for ch, sprite in zip(chars, sprites):
             rendered = render_character(
                 sprite,
@@ -3830,7 +3919,9 @@ without moving or resizing the image.</li>
             ni.contrast = item.contrast
             ni.setZValue(item.zValue())
             self.scene.addItem(ni)
-            self.items.append(ni)
+            ni.stackBefore(item)
+            self.items.insert(insert_at, ni)
+            insert_at += 1
             ni.setVisible(False)
             before[ni] = ni.capture_state()
             ni.setVisible(True)
@@ -3968,6 +4059,7 @@ without moving or resizing the image.</li>
                 item.setSelected(False)
 
     def _confirm_discard(self):
+        self._flush_all_debounced()
         if not self._dirty:
             return True
         box = QMessageBox(self)
@@ -4010,6 +4102,19 @@ without moving or resizing the image.</li>
             self.params["color"],
         )
 
+    def _layout_sprites(self, text):
+        return {
+            char: self._sprite_for(char, self.params["color"])
+            for char in set(text)
+        }
+
+    def _effective_layout_text(self):
+        chars = iter(item.char for item in self.items if item.layout_anchored)
+        return "".join(
+            next(chars) if not char.isspace() else char
+            for char in self.params["text"]
+        )
+
     def _on_layout_changed(self, _=None):
         layout_before = self._layout_params()
         self.letter_spacing = self.letter_spacing_spin.value()
@@ -4019,10 +4124,11 @@ without moving or resizing the image.</li>
 
         canvas_before = self.canvas_size
         before = self._capture_all()
+        text = self._effective_layout_text()
         placements, (canvas_w, canvas_h) = layout_characters(
-            self.params["text"],
+            text,
             self.font_paths,
-            char_images=self._char_cache,
+            char_images=self._layout_sprites(text),
             letter_spacing=self.letter_spacing,
             line_spacing=self.line_spacing,
             baseline=self.baseline,
@@ -4117,8 +4223,8 @@ without moving or resizing the image.</li>
         for item in self.items:
             if item.rotation_quality != quality:
                 item.rotation_quality = quality
+                item._pix_cache.clear()
                 if item.rotation % 90:
-                    item._pix_cache.clear()
                     item.update_pixmap()
         self._push(before)
         self._sync_panel()
@@ -4170,8 +4276,9 @@ without moving or resizing the image.</li>
         )
 
     def export_image(self):
-        if self._in_canvas_gesture():
+        if self._in_canvas_gesture() or self._in_slider_gesture():
             return False
+        self._flush_all_debounced()
         if not self._has_visible_items():
             self._warn_nothing_to_export()
             return False

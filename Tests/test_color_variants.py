@@ -308,3 +308,36 @@ def test_palette_changer_has_the_app_icon(qapp):
         assert not window.windowIcon().isNull()
     finally:
         window.close()
+
+
+def test_editor_tone_adjustments_match_palette_tool_mirror():
+    from editor import apply_adjustments as editor_adjustments
+
+    pixels = [
+        (0, 0, 0, 0),
+        (32, 32, 32, 255),
+        (176, 184, 224, 255),
+        (200, 100, 50, 128),
+        (248, 248, 248, 255),
+        (255, 0, 0, 0),
+    ]
+    for brightness, saturation, contrast in (
+        (1.0, 1.0, 1.0),
+        (1.5, 1.0, 1.0),
+        (1.0, 0.0, 1.0),
+        (1.0, 2.0, 1.0),
+        (1.0, 1.0, 1.4),
+        (0.8, 1.5, 0.7),
+        (0.0, 1.0, 1.0),
+        (2.0, 3.0, 0.0),
+    ):
+        image = Image.new("RGBA", (len(pixels), 1))
+        for x, pixel in enumerate(pixels):
+            image.putpixel((x, 0), pixel)
+        expected = apply_adjustments(image, brightness, saturation, contrast)
+        actual = editor_adjustments(image, brightness, saturation, contrast)
+        assert actual.tobytes() == expected.tobytes(), (
+            brightness,
+            saturation,
+            contrast,
+        )
