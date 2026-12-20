@@ -1,10 +1,12 @@
 # Build MetalSlugFontReborn
 
 ## Requirements
+
 - [uv](https://astral.sh/uv)
-- [Rust](https://www.rust-lang.org/) (**Highly Recommended**, for the native rotation engine)
+- [Rust](https://www.rust-lang.org/) (recommended, for the native rotation engine)
 
 On Linux, install the XCB utility:
+
 ```sh
 # Ubuntu/Debian
 sudo apt install libxcb-cursor0
@@ -17,8 +19,9 @@ sudo pacman -S xcb-util-cursor
 ```
 
 ## Setup
+
 1. Clone the repository and enter the directory.
-2. Initialize the environment and build the native engine.
+2. Set up the environment and build the native engine.
 
 ```sh
 git clone https://github.com/Mitra-88/MetalSlugFontReborn.git
@@ -29,7 +32,8 @@ cargo build --release --manifest-path rust/rotsprite-rs/Cargo.toml
 ```
 
 ## Packaging
-Generate the application bundle with PyInstaller.
+
+Build the app bundle with PyInstaller.
 
 ### Windows (PowerShell)
 ```powershell
@@ -51,4 +55,5 @@ mv dist/MetalSlugFontReborn/_internal/Assets dist/MetalSlugFontReborn/
 ```
 
 ## Optimization
-The commands above create a functional but large build. Release artifacts are further reduced by removing unused Qt modules and Pillow codecs. The exact trim lists are in [.github/workflows/build.yml](../.github/workflows/build.yml).
+
+The commands above create a working but large build. Release artifacts are smaller because the workflows remove unused Qt modules and Pillow codecs. The exact trim lists are in [.github/workflows/build.yml](../.github/workflows/build.yml).

@@ -1,6 +1,6 @@
 # MetalSlugFontReborn Character Support
 
-Here you can find which characters MetalSlugFontReborn supports.
+Characters and symbols each font can render.
 
 ## Font 1 Support
 

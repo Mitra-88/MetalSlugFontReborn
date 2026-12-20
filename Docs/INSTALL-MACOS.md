@@ -1,24 +1,13 @@
-# **Linux:**
+# macOS
 
-1. Get the latest release of [MetalSlugFontReborn](https://github.com/Mitra-88/MetalSlugFontReborn/releases/latest).
+1. Download the latest release from [MetalSlugFontReborn](https://github.com/Mitra-88/MetalSlugFontReborn/releases/latest).
 
    ![Download MetalSlugFontReborn](Markdown/Docs/Download.png)
 
-**Extract and Run MetalSlugFontReborn:**
-   - Locate and extract `MetalSlugFontReborn-v3.x.x-macOS-ARM64.zip`.
-   - Go to the `MetalSlugFontReborn` folder.
-   - Run `MetalSlugFontReborn`.
+2. Extract `MetalSlugFontReborn-v3.x.x-macOS-ARM64.zip`, open the `MetalSlugFontReborn` folder, and run `MetalSlugFontReborn`. The build is unsigned, so right-click it and choose Open (or run `xattr -cr MetalSlugFontReborn.app`) the first time.
 
-3. **Select a Font:**
-   - Upon opening MetalSlugFontReborn, choose your desired font and color, you can them [preview](EXAMPLES.md) here.
+3. Pick a font and color. You can [preview the fonts](EXAMPLES.md) here.
 
- ![MetalSlugFontReborn](Markdown/Docs/Windows/MetalSlugFontReborn-Qt.png)
+   ![MetalSlugFontReborn](Markdown/Docs/Windows/MetalSlugFontReborn-Qt.png)
 
-4. **Input Your Text:**
-   - Enter the text you want to convert to the metal slug font.
-
-5. **Generate the Image:**
-   - Click `Generate Image` to create the stylized image.
-
-6. **View the Result:**
-   - The program will save the stylized image. By default, it will be saved on your desktop. You can choose a different location if desired.
+4. Type your text and click `Generate Image`. The PNG is saved to your Desktop by default; use `Change…` in the main window to pick another folder.

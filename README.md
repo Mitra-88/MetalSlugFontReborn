@@ -2,7 +2,7 @@
 
 # MetalSlugFontReborn
 
-**A sleek, cross-platform desktop application for generating Metal Slug text art.**
+**A cross-platform desktop app for making Metal Slug text images.**
 
 <p align="center">
   <a href="https://www.python.org/">
@@ -61,12 +61,11 @@
   </a>
 </p>
 
-> 💡 **Enjoy the project?** 
-> If you have a GitHub account and found this repository helpful, please consider giving it a ⭐! It helps others discover the tool and it makes me happy!
+> 💡 **If this helped you**, think about giving the repo a ⭐. It helps other people find it, and it makes me happy!
 
 # Overview
 
-MetalSlugFontReborn is a free, open-source desktop app built with PySide6 and Pillow that generates images from text using sprite-based fonts extracted from the Metal Slug series. It supports multiple font styles, color variations, live previews, line wrapping, compression options.
+MetalSlugFontReborn is a free, open-source desktop app built with PySide6 and Pillow. It renders text into an image using sprite fonts taken from the Metal Slug series, with five font styles, color variants, live preview, line breaks and adjustable PNG compression.
 
 ![MetalSlugFontRebornShowCase](Docs/Markdown/Showcase.png)
 
@@ -82,14 +81,14 @@ MetalSlugFontReborn is a free, open-source desktop app built with PySide6 and Pi
 
 ## Features
 
-- **Multiple Font Styles** - Choose from 5 Metal Slug font variations
-- **Rich Color Palette** - Blue, Orange, Gold, and Yellow variants
-- **Real-time Preview** - See your text rendered instantly as you type
-- **Advanced Mode** - Optional per-character editor: drag, scale, stretch, rotate, recolor and replace each character, with snapping, multi-select and undo/redo (see [examples](Docs/EXAMPLES.md#advanced-mode))
-- **Theme Support** - Light, Dark, and Tokyo Night themes
-- **Cross-platform** - Works natively on Windows, macOS, and Linux.
-- **On-the-Fly Compression** - Adjustable PNG compression levels (0-9) to balance file size.
-- **Character Support Reference** - A built-in, easy-to-read guide showing exactly which characters and symbols are supported by each font!
+- **Five font styles** - Pick from fonts 1 to 5
+- **Color variants** - Blue, Orange, Gold and Yellow, depending on the font
+- **Live preview** - The image updates as you type
+- **Advanced editor** - Optional per-character editor: drag, scale, stretch, rotate, recolor and replace characters, with snapping, multi-select and undo/redo (see [examples](Docs/EXAMPLES.md#advanced-mode))
+- **Themes** - Light, Dark and Tokyo Night
+- **Cross-platform** - Runs on Windows, macOS and Linux
+- **PNG compression** - Choose a level from 0 to 9 to balance save time and file size
+- **Supported characters** - Built-in guide to the characters and symbols each font supports
 
 ## System Requirements
 
@@ -103,30 +102,30 @@ MetalSlugFontReborn is a free, open-source desktop app built with PySide6 and Pi
 
 > **macOS:** Built for Apple Silicon. I don't own a Mac to verify, but it should work.
 
-> **Linux:** Tested on the distributions above. The app runs under X11 by default and also works on Wayland through XWayland, so the window manager provides the title bar and resize borders. You can also use the [web app](https://metalslugfontrebornsolid2.mitra88dev.workers.dev/) (everything except the editor, no install) or [build from source](Docs/BUILD.md) (it's easy, trust me!)
+> **Linux:** Tested on the distributions above. The app uses X11 by default and also runs on Wayland through XWayland, where the window manager draws the title bar and resize borders. There is also a [web app](https://metalslugfontrebornsolid2.mitra88dev.workers.dev/) with every feature except the editor (nothing to install), or you can [build from source](Docs/BUILD.md).
 
 ### Resource Footprint
 - **RAM Usage:** ~45-150MB (varies with OS)
 - **Disk Space:** ~65-130MB (varies with OS)
 
-> If your system doesn't meet these requirements, try the [web app](https://metalslugfontrebornsolid2.mitra88dev.workers.dev/). It runs in any modern browser with every feature except the advanced editor.
+> If your system doesn't meet these requirements, the [web app](https://metalslugfontrebornsolid2.mitra88dev.workers.dev/) runs in a modern browser and has every feature except the advanced editor.
 
 ## Installing MetalSlugFontReborn
 
-To download and use MetalSlugFontReborn, See the **[installation guide](Docs/INSTALL-SELECT.md)** to find the right method for your OS, pre-built binaries are available for all supported platforms.
+Pick your OS in the **[installation guide](Docs/INSTALL-SELECT.md)**. Pre-built binaries are available for Windows, Linux and macOS.
 
 ## Examples & Supported Characters
 
-- [View generated image examples](Docs/EXAMPLES.md)
-- [Browse supported characters by font](Docs/SUPPORTED.md)
+- [Generated image examples](Docs/EXAMPLES.md)
+- [Supported characters by font](Docs/SUPPORTED.md)
 
 ## How to Contribute
 
-1. **Found a bug?** → [Open an issue](https://github.com/Mitra-88/MetalSlugFontReborn/issues) with steps to reproduce
+1. **Found a bug?** → [Open an issue](https://github.com/Mitra-88/MetalSlugFontReborn/issues) with steps to reproduce it
 2. **Have an idea?** → [Start a discussion or open a feature request](https://github.com/Mitra-88/MetalSlugFontReborn/issues)
 3. **Want to contribute code?** → Fork the repo, make your changes, and [submit a pull request](https://github.com/Mitra-88/MetalSlugFontReborn/pulls)
 
-Please check existing issues and PRs before opening a new one to avoid duplicates.
+Check existing issues and PRs before opening a new one so we don't get duplicates.
 
 ## License
 
@@ -134,25 +133,25 @@ This project is licensed under the [GNU General Public License v3.0](LICENSE).
 
 ## Credits
 
-I want to say a big thank you to the individuals who helped me.
+Thanks to everyone who helped with this project:
 
-- [SNK Corporation](https://www.snk-corp.co.jp): Used some of their assets.
-- [AmbitiousFlowDev](https://github.com/AmbitiousFlowDev): for assisting in the development of the program and webapp.
-- [Division 六](https://6th-divisions-den.com): inspiring me to create the program in the first place and providing assets for fonts 1 to 4.
-- [GussPrint](https://www.spriters-resource.com/submitter/Gussprint): for providing assets for font 5.
-- [BinRich](https://discord.com/users/477459550904254464): for providing diacritic marks.
+- [SNK Corporation](https://www.snk-corp.co.jp): some in-game assets.
+- [AmbitiousFlowDev](https://github.com/AmbitiousFlowDev): helped with the desktop app and web app.
+- [Division 六](https://6th-divisions-den.com): inspired me to start the project and provided assets for fonts 1 to 4.
+- [GussPrint](https://www.spriters-resource.com/submitter/Gussprint): provided assets for font 5.
+- [BinRich](https://discord.com/users/477459550904254464): provided diacritic marks.
 
 ### Tools & Technologies
 
-- [PySide6](https://doc.qt.io/qtforpython-6/): For the GUI
-- [Pillow](https://pillow.readthedocs.io/en/stable/): For image processing
-- [PyInstaller](https://pyinstaller.org/en/stable): For compiling the program
-- [Ruff](https://docs.astral.sh/ruff/): Python linter and code formatter.
-- [SkyblockerMod](https://github.com/SkyblockerMod/Skyblocker): Issue Template.
-- [Aseprite](https://github.com/aseprite/aseprite): Reference for the rotation algorithm and the advanced editor's design.
+- [PySide6](https://doc.qt.io/qtforpython-6/): GUI.
+- [Pillow](https://pillow.readthedocs.io/en/stable/): image processing.
+- [PyInstaller](https://pyinstaller.org/en/stable): packaging the app.
+- [Ruff](https://docs.astral.sh/ruff/): linting and formatting.
+- [SkyblockerMod](https://github.com/SkyblockerMod/Skyblocker): issue template.
+- [Aseprite](https://github.com/aseprite/aseprite): reference for the rotation algorithm and the editor's design.
 
 ## Disclaimer
 
-To be absolutely clear: I do not own any of the Metal Slug assets, nor is this project affiliated with or endorsed by SNK. This is simply a passion project made by a fan, for other fans who need to generate this text as much as I did! All rights to the original characters, fonts, and assets belong to SNK.
+I do not own any of the Metal Slug assets, and this project is not affiliated with or endorsed by SNK. It is a fan project made for other fans who need Metal Slug text like I did. All rights to the original characters, fonts and assets belong to SNK.
 
 _Made with ❤️ by Mitra-88_
