@@ -1,0 +1,130 @@
+name: Test
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+    branches:
+      - Development
+      - Stable
+    paths:
+      - '.github/workflows/**'
+      - '.python-version'
+      - 'Assets/**'
+      - 'Docs/SUPPORTED.md'
+      - 'LICENSE'
+      - 'Src/**'
+      - 'Tests/**'
+      - 'Tools/**'
+      - 'pytest.ini'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'rust/**'
+      - 'versionfile.txt'
+  workflow_dispatch:
+
+jobs:
+  python:
+    name: Python (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          fetch-depth: 0
+
+      - name: Install uv (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://astral.sh/uv/install.ps1 | iex
+          echo "$env:USERPROFILE\.local\bin" >> $env:GITHUB_PATH
+
+      - name: Install uv (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Python
+        run: uv python install 3.15
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Install Linux Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+
+      - name: Build native rotation library
+        run: cargo build --release --manifest-path rust/rotsprite-rs/Cargo.toml
+
+      - name: Rust tests
+        run: cargo test --release --manifest-path rust/rotsprite-rs/Cargo.toml
+
+      - name: Python tests (native required, offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MSFR_REQUIRE_NATIVE: "1"
+        run: uv run --frozen --no-sync python -m pytest -q
+
+      - name: Ruff
+        run: uv run --frozen --no-sync python -m ruff check Src Tests Tools
+
+      - name: Whitespace check
+        shell: bash
+        run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify -q "${base}^{commit}" >/dev/null; then
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              git diff --check "${base}...HEAD"
+            else
+              git diff --check "${base}..HEAD"
+            fi
+          else
+            git show --check --format= HEAD
+          fi
+
+  pure-rotation:
+    name: Pure Python rotation fallback
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+
+      - name: Install uv
+        shell: bash
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Python
+        run: uv python install 3.15
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Install Linux Qt runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+
+      - name: Build native rotation library
+        run: cargo build --release --manifest-path rust/rotsprite-rs/Cargo.toml
+
+      - name: Python tests (pure fallback, offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          MSFR_ROTSPRITE_PURE: "1"
+        run: |
+          uv run --frozen --no-sync python -c "import sys; sys.path.insert(0, 'Src'); import rotsprite; assert rotsprite._load_native() is None"
+          uv run --frozen --no-sync python -m pytest -q
