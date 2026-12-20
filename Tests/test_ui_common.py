@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
@@ -194,3 +196,81 @@ def test_markdown_separates_symbols_for_readability():
     )
     assert "`" in line
     assert "` `" in line
+
+
+def _relative_luminance(color):
+    channels = []
+    for value in color.red(), color.green(), color.blue():
+        normalized = value / 255.0
+        channels.append(
+            normalized / 12.92
+            if normalized <= 0.04045
+            else ((normalized + 0.055) / 1.055) ** 2.4
+        )
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def _contrast_ratio(first, second):
+    high = max(_relative_luminance(first), _relative_luminance(second))
+    low = min(_relative_luminance(first), _relative_luminance(second))
+    return (high + 0.05) / (low + 0.05)
+
+
+def test_theme_text_and_highlight_contrast_meets_wcag(qapp):
+    from PySide6.QtGui import QPalette
+
+    from themes import dark_mode, light_mode, tokyo_night
+
+    pairs = (
+        (QPalette.ColorRole.Window, QPalette.ColorRole.WindowText),
+        (QPalette.ColorRole.Base, QPalette.ColorRole.Text),
+        (QPalette.ColorRole.Base, QPalette.ColorRole.PlaceholderText),
+        (QPalette.ColorRole.Base, QPalette.ColorRole.Link),
+        (QPalette.ColorRole.Highlight, QPalette.ColorRole.HighlightedText),
+    )
+    for factory in (light_mode, dark_mode, tokyo_night):
+        palette = factory()
+        for background, foreground in pairs:
+            ratio = _contrast_ratio(
+                palette.color(background), palette.color(foreground)
+            )
+            assert ratio >= 4.5, (factory.__name__, background, foreground, ratio)
+
+
+def test_set_theme_syncs_native_color_scheme(qapp, tmp_path, monkeypatch):
+    class FakeHints:
+        def __init__(self):
+            self.calls = []
+
+        def setColorScheme(self, scheme):
+            self.calls.append(("set", scheme))
+
+        def unsetColorScheme(self):
+            self.calls.append(("unset", None))
+
+        def colorScheme(self):
+            return Qt.ColorScheme.Light
+
+    hints = FakeHints()
+    monkeypatch.setattr(ui_common.QApplication, "styleHints", staticmethod(lambda: hints))
+    monkeypatch.setattr(ui_common, "config", Config(tmp_path / "config.toml"))
+
+    set_theme("Dark")
+    assert ("set", Qt.ColorScheme.Dark) in hints.calls
+    hints.calls.clear()
+    set_theme("Light")
+    assert ("set", Qt.ColorScheme.Light) in hints.calls
+    hints.calls.clear()
+    monkeypatch.setattr(ui_common, "config", Config(tmp_path / "fresh.toml"))
+    set_theme()
+    assert ("unset", None) in hints.calls
+
+
+def test_app_source_uses_no_stylesheets():
+    src = Path(__file__).resolve().parent.parent / "Src"
+    offenders = [
+        path.name
+        for path in sorted(src.glob("*.py"))
+        if "setStyleSheet" in path.read_text(encoding="utf-8")
+    ]
+    assert offenders == []

@@ -74,30 +74,30 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(MARGIN, MARGIN, MARGIN, MARGIN)
         root.setSpacing(SPACING)
 
-        input_group = QGroupBox("1. Choose the sprites to recolor")
+        input_group = QGroupBox("1. Sprites")
         input_layout = QVBoxLayout(input_group)
         input_row = QHBoxLayout()
         self.input_entry = QLineEdit()
         self.input_entry.setPlaceholderText(
-            "Folder with .png sprites, subfolders included"
+            "Folder of .png sprites, including subfolders"
         )
         self.input_entry.returnPressed.connect(self._load_palette)
         browse_input = QPushButton("Browse...")
-        browse_input.setToolTip("Pick the folder that holds the sprites")
+        browse_input.setToolTip("Pick a folder of sprites.")
         browse_input.clicked.connect(self._browse_input)
         self.load_button = QPushButton("Load Palette")
-        self.load_button.setToolTip("Detect the colors these sprites use")
+        self.load_button.setToolTip("Find the colors used in these sprites.")
         self.load_button.clicked.connect(self._load_palette)
         input_row.addWidget(self.input_entry, 1)
         input_row.addWidget(browse_input)
         input_row.addWidget(self.load_button)
         input_layout.addLayout(input_row)
 
-        self.palette_label = QLabel("Load a folder to see its palette.")
+        self.palette_label = QLabel("Load a folder to see its colors.")
         input_layout.addWidget(self.palette_label)
         root.addWidget(input_group)
 
-        palette_group = QGroupBox("2. Detected palette")
+        palette_group = QGroupBox("2. Detected colors")
         palette_layout = QVBoxLayout(palette_group)
         self.swatch_scroll = QScrollArea()
         self.swatch_scroll.setWidgetResizable(True)
@@ -116,14 +116,13 @@ class MainWindow(QMainWindow):
         self.hue_slider.setRange(0, 360)
         self.hue_slider.setValue(0)
         self.hue_slider.setToolTip(
-            "Rotate every detected color around the color wheel. "
-            "0 leaves the palette unchanged."
+            "Rotate every detected color. 0 leaves the colors unchanged."
         )
         self.hue_slider.valueChanged.connect(self._on_hue_changed)
         hue_row.addWidget(self.hue_slider, 1)
         self.hue_preview = QLabel()
         self.hue_preview.setFixedSize(22, 22)
-        self.hue_preview.setToolTip("The color family the palette is shifted to")
+        self.hue_preview.setToolTip("Preview of the shifted color")
         hue_row.addWidget(self.hue_preview)
         self.hue_value_label = QLabel("0°")
         hue_row.addWidget(self.hue_value_label)
@@ -135,7 +134,7 @@ class MainWindow(QMainWindow):
             self.hue_value_label,
         ]
 
-        adjust_group = QGroupBox("3. Fine tuning (optional)")
+        adjust_group = QGroupBox("3. Adjustments (optional)")
         self.adjustment_sliders = {}
         self.adjustment_labels = {}
         adjust_grid = QGridLayout(adjust_group)
@@ -155,7 +154,7 @@ class MainWindow(QMainWindow):
             adjust_grid.addWidget(percent, row, 2)
         self.adjustment_sliders["brightness"].setValue(100)
         reset_button = QPushButton("Reset")
-        reset_button.setToolTip("Brightness, saturation and contrast back to 100%")
+        reset_button.setToolTip("Reset brightness, saturation and contrast to 100%")
         reset_button.clicked.connect(self._reset_adjustments)
         adjust_grid.addWidget(reset_button, 0, 3, len(ADJUSTMENTS), 1)
         root.addWidget(adjust_group)
@@ -169,10 +168,10 @@ class MainWindow(QMainWindow):
         output_row = QHBoxLayout()
         self.output_entry = QLineEdit()
         self.output_entry.setPlaceholderText(
-            "Name (created next to the input folder) or full path"
+            "Folder name (created beside the input) or full path"
         )
         browse_output = QPushButton("Browse...")
-        browse_output.setToolTip("Pick where the recolored copies are written")
+        browse_output.setToolTip("Choose where the recolored copies go.")
         browse_output.clicked.connect(self._browse_output)
         output_row.addWidget(self.output_entry, 1)
         output_row.addWidget(browse_output)
@@ -182,7 +181,7 @@ class MainWindow(QMainWindow):
         self.export_button = QPushButton("Export Recolored Copies")
         self.export_button.setEnabled(False)
         self.export_button.setToolTip(
-            "Write a recolored copy of every sprite into the output folder"
+            "Save a recolored copy of every sprite into the output folder."
         )
         self.export_button.clicked.connect(self._export)
         self.output_entry.returnPressed.connect(self._export)
@@ -280,7 +279,7 @@ class MainWindow(QMainWindow):
         folder = self.input_entry.text().strip()
         if not folder:
             QMessageBox.information(
-                self, "Input Folder", "Choose or write the input folder first."
+                self, "Input Folder", "Choose an input folder first."
             )
             return
         try:
@@ -290,14 +289,15 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "No Sprites",
-                    f"No .png sprites found (subfolders are scanned too):\n{folder}",
+                    "No .png sprites found in this folder or its subfolders:\n"
+                    f"{folder}",
                 )
                 return
             self._palette = collect_palette(self._files, max_colors=None)
         except (OSError, ValueError, Image.DecompressionBombError) as e:
             self._reset_palette_state()
             QMessageBox.critical(
-                self, "Palette Changer", f"Could not read the sprites:\n{e}"
+                self, "Palette Changer", f"Couldn't read the sprites:\n{e}"
             )
             return
         self._mappings = {}
@@ -315,8 +315,8 @@ class MainWindow(QMainWindow):
         self.export_button.setEnabled(True)
         self._set_tuning_enabled(True)
         label = (
-            f"{len(self._files)} sprites, {len(self._palette)} colors detected. "
-            "Drag the hue slider to shift every color at once."
+            f"{len(self._files)} sprites, {len(self._palette)} colors. "
+            "Drag the hue slider to shift them all at once."
         )
         self.palette_label.setText(label)
 
@@ -388,8 +388,8 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(
             self,
             "Output Folder",
-            "The output folder must differ from the input folder, "
-            "or exporting would overwrite the original sprites.",
+            "Pick an output folder other than the input folder. Exporting "
+            "there would overwrite the original sprites.",
         )
 
     def _export(self):
@@ -404,7 +404,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Nothing to Do",
-                "Replace at least one color or move an adjustment off 100%.",
+                "Replace at least one color or change an adjustment from 100%.",
             )
             return
         output_dir = resolve_output_dir(
@@ -414,7 +414,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Output Folder",
-                "Write the output folder (name or full path) first.",
+                "Enter an output folder name or full path first.",
             )
             return
         input_dir = Path(self.input_entry.text().strip())
@@ -432,7 +432,7 @@ class MainWindow(QMainWindow):
             )
         except (OSError, ValueError, Image.DecompressionBombError) as e:
             QMessageBox.critical(
-                self, "Export Failed", f"Could not export the sprites:\n{e}"
+                self, "Export Failed", f"Couldn't export the sprites:\n{e}"
             )
             return
         self.status_label.setText(f"Recolored {saved} sprites into {output_dir}.")

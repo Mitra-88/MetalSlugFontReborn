@@ -8,7 +8,7 @@ from PIL import __version__ as pillow_version
 from PyInstaller import __version__ as pyinstaller_version
 from PySide6 import __version__ as pyside6_version
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QFontDatabase, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -120,17 +120,31 @@ def resolve_auto_theme(scheme=None):
     return "Dark" if scheme == Qt.ColorScheme.Dark else "Light"
 
 
-def set_theme(theme_name=None):
+def _sync_native_color_scheme(theme_name):
+    dark = theme_name in ("Dark", "Tokyo Night")
+    QApplication.styleHints().setColorScheme(
+        Qt.ColorScheme.Dark if dark else Qt.ColorScheme.Light
+    )
+
+
+def set_theme(theme_name=None, scheme=None):
+    if theme_name is not None and theme_name not in theme_list:
+        return
+    save_choice = theme_name is not None
+    explicit = save_choice
     if theme_name is None:
-        theme_name = load_config("theme")
-        if not isinstance(theme_name, str) or theme_name not in theme_list:
-            theme_name = resolve_auto_theme()
-        QApplication.setPalette(theme_list[theme_name]())
-        return
-    if theme_name not in theme_list:
-        return
+        stored = load_config("theme")
+        if isinstance(stored, str) and stored in theme_list:
+            theme_name = stored
+            explicit = True
+        else:
+            QApplication.styleHints().unsetColorScheme()
+            theme_name = resolve_auto_theme(scheme)
+    if explicit:
+        _sync_native_color_scheme(theme_name)
     QApplication.setPalette(theme_list[theme_name]())
-    save_config("theme", theme_name)
+    if save_choice:
+        save_config("theme", theme_name)
 
 
 def theme_setup_needed(scheme=None):
@@ -149,7 +163,7 @@ def build_theme_setup_dialog(parent=None):
     dialog = QMessageBox(parent)
     dialog.setWindowTitle("Choose a Theme")
     dialog.setText(
-        "The system theme could not be detected.\nPick the theme you want to use:"
+        "Your system theme couldn't be detected.\nChoose a theme:"
     )
     theme_buttons = {
         name: dialog.addButton(name, QMessageBox.AcceptRole) for name in theme_list
@@ -287,14 +301,12 @@ def build_about_dialog(parent=None):
 
     copy_button = QPushButton("Copy for Bug Report")
     copy_button.setObjectName("copy_diagnostics_button")
-    copy_button.setToolTip(
-        "Copy the system and version details to the clipboard for bug reports"
-    )
+    copy_button.setToolTip("Copy these details for a bug report.")
     copy_button.clicked.connect(_copy_diagnostics)
     copy_row.addWidget(copy_button)
     system_layout.addLayout(copy_row)
 
-    about_layout.addWidget(create_group("System Information:", system_layout))
+    about_layout.addWidget(create_group("System information", system_layout))
     about_layout.addStretch()
     credit = QLabel("Made with ❤️ by Mitra-88")
     credit.setAlignment(Qt.AlignCenter)
@@ -307,7 +319,9 @@ def build_about_dialog(parent=None):
     license_text_edit = QPlainTextEdit()
     license_text_edit.setReadOnly(True)
     license_text_edit.setLineWrapMode(QPlainTextEdit.WidgetWidth)
-    license_text_edit.setStyleSheet("font-family: Consolas, 'Courier New', monospace;")
+    license_text_edit.setFont(
+        QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+    )
 
     license_layout.addWidget(license_text_edit)
     tab_widget.addTab(license_tab, "License")
@@ -337,7 +351,7 @@ def about_section(parent=None):
 
 LICENSE_FALLBACK = (
     "MetalSlugFontReborn is distributed under the "
-    "GNU General Public License v3.0. The full license text was not "
+    "GNU General Public License v3.0. The full license text wasn't "
     "found in this installation."
 )
 
@@ -376,7 +390,7 @@ def build_supported_characters_markdown():
     lines = [
         "# MetalSlugFontReborn Character Support",
         "",
-        "Here you can find which characters MetalSlugFontReborn supports.",
+        "Characters and symbols each font can render.",
     ]
     for font in get_font_ids():
         chars = get_font_charset(font)
@@ -414,7 +428,7 @@ def build_supported_document_markdown():
     lines = [
         "# MetalSlugFontReborn Character Support",
         "",
-        "Here you can find which characters MetalSlugFontReborn supports.",
+        "Characters and symbols each font can render.",
     ]
     for font in get_font_ids():
         chars = get_font_charset(font)
@@ -445,18 +459,6 @@ class SupportedCharactersDialog(QDialog):
         root.setContentsMargins(20, 20, 20, 20)
         root.setSpacing(10)
 
-        header = QLabel("Character Support Reference")
-        header.setAlignment(Qt.AlignCenter)
-        font = header.font()
-        font.setPointSize(14)
-        font.setBold(True)
-        header.setFont(font)
-        root.addWidget(header)
-
-        sub = QLabel("Check below to see which characters your font can render.")
-        sub.setAlignment(Qt.AlignCenter)
-        root.addWidget(sub)
-
         browser = QTextBrowser()
         browser.setOpenExternalLinks(False)
         browser.setMarkdown(build_supported_characters_markdown())
@@ -464,7 +466,7 @@ class SupportedCharactersDialog(QDialog):
 
         row = QHBoxLayout()
         row.addStretch()
-        close_btn = QPushButton("Got it!")
+        close_btn = QPushButton("Close")
         close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.clicked.connect(self.accept)
         row.addWidget(close_btn)
@@ -484,7 +486,7 @@ class ViewSupportedButton(QPushButton):
         self.clicked.connect(self._on_click)
 
     def reveal(self):
-        self.setText("Some sprites are missing - view supported characters")
+        self.setText("Some characters are missing - view what's supported")
 
     def reset_to_normal(self):
         self.setText("View Supported Characters")

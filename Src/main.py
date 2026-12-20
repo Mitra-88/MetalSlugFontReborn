@@ -25,12 +25,10 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
-    QFont,
-    QGradient,
+    QFontDatabase,
     QIcon,
-    QLinearGradient,
+    QKeySequence,
     QPainter,
-    QPaintEvent,
     QPalette,
     QPen,
     QPixmap,
@@ -94,11 +92,13 @@ DISABLE_COMPRESSION = 0
 
 PREVIEW_LABEL_MARGIN = 6
 
-MAIN_LAYOUT_SPACING = 18
-MAIN_LAYOUT_MARGIN = 22
-TEXT_INPUT_MAX_HEIGHT = 55
+MAIN_LAYOUT_SPACING = 16
+MAIN_LAYOUT_MARGIN = 20
+TEXT_INPUT_MAX_HEIGHT = 64
 FORM_LAYOUT_H_SPACING = 20
 GENERATE_BUTTON_MIN_HEIGHT = 42
+INITIAL_WINDOW_SIZE = QSize(760, 720)
+INITIAL_SCREEN_MARGIN = 96
 
 PREVIEW_MIN_HEIGHT = 140
 PREVIEW_TIMER_INTERVAL = 150
@@ -116,7 +116,7 @@ COMPRESS_LEVEL_LABEL_WIDTH = 20
 COMPRESS_HINTS = (
     (0, "fastest save, largest file"),
     (2, "fast save, larger file"),
-    (6, "balanced (recommended)"),
+    (6, "balanced (good default)"),
     (8, "slow save, smaller file"),
     (9, "smallest file, slowest save"),
 )
@@ -125,8 +125,6 @@ TOOLTIP_DURATION = 5000
 
 COLOR_ICON_SIZE = 16
 COLOR_ICON_MARGIN = 1
-
-WARNING_LABEL_HEIGHT = 28
 
 ZOOM_MIN = 10
 ZOOM_MAX = 100
@@ -159,11 +157,11 @@ def missing_plugin_message(frozen, plugin_base):
             return None
     checked = "\n".join(f"  {base / layout}" for layout in PLATFORM_PLUGIN_DIRS)
     return (
-        "This installation of MetalSlugFontReborn is incomplete.\n"
-        "The Qt platform plugin directory is missing or empty. Checked:\n"
+        "This copy of MetalSlugFontReborn is incomplete.\n"
+        "The Qt platform plugin folder is missing or empty. Checked:\n"
         f"{checked}\n"
-        "The download or extraction most likely did not finish. "
-        "Re-download and extract the full folder, then try again."
+        "The download or extraction probably didn't finish. "
+        "Download and extract the full folder again, then try again."
     )
 
 
@@ -179,61 +177,14 @@ def pick_style(os_name, release, available):
     return lookup.get(wanted.lower(), "Fusion")
 
 
-class ChromaWarningLabel(QWidget):
-    def __init__(self, text, parent=None):
-        super().__init__(parent)
-        self.text = text
-        self.offset = 0
-
-        self.warning_font = QFont()
-        self.warning_font.setPointSize(10)
-        self.warning_font.setItalic(True)
-        self.warning_font.setBold(True)
-
-        self._gradient_width = 300
-        self._gradient = QLinearGradient(0, 0, self._gradient_width, 0)
-        self._gradient.setSpread(QGradient.Spread.RepeatSpread)
-
-        for i in range(11):
-            pos = i / 10.0
-            hue = int(pos * 359)
-            self._gradient.setColorAt(pos, QColor.fromHsv(hue, 255, 255))
-
-        self._pen = QPen(self._gradient, 1)
-
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self._update_chroma)
-
-        self.setMinimumHeight(WARNING_LABEL_HEIGHT)
-
-    def sizeHint(self):
-        height = max(WARNING_LABEL_HEIGHT, self.fontMetrics().height() + 8)
-        return QSize(super().sizeHint().width(), height)
-
-    def showEvent(self, event):
-        self.timer.start(66)
-        super().showEvent(event)
-
-    def hideEvent(self, event):
-        self.timer.stop()
-        super().hideEvent(event)
-
-    def _update_chroma(self):
-        self.offset = (self.offset + 5) % self._gradient_width
-        self.update()
-
-    def paintEvent(self, _: QPaintEvent):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-
-        painter.setFont(self.warning_font)
-        painter.setPen(self._pen)
-
-        painter.translate(self.offset, 0)
-        text_rect = self.rect().translated(-self.offset, 0)
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self.text)
-
-        painter.end()
+def _apply_italic(label, foreground_role=None, bold=False):
+    font = label.font()
+    font.setItalic(True)
+    if bold:
+        font.setBold(True)
+    label.setFont(font)
+    if foreground_role is not None:
+        label.setForegroundRole(foreground_role)
 
 
 class ElidedLabel(QLabel):
@@ -378,9 +329,9 @@ class ImageWorker(QObject):
                 or width * height > PREVIEW_MAX_PIXELS
             ):
                 self.preview_failed.emit(
-                    "Preview is too large to display!\n"
-                    "The image is perfectly fine, but it exceeds the limits for "
-                    "live previews. It will still generate successfully.",
+                    "Preview is too large to display.\n"
+                    "The image itself is fine, but it is over the live preview limit.\n"
+                    "The PNG will still save normally.",
                     False,
                 )
                 return
@@ -394,10 +345,12 @@ class ImageWorker(QObject):
             )
             self.preview_ready.emit(image)
         except PILImage.DecompressionBombError:
-            self.preview_failed.emit("Image is too large to generate!", False)
+            self.preview_failed.emit(
+                "This image is too large to generate.", False
+            )
         except FileNotFoundError as e:
             self.preview_failed.emit(
-                f"{e}\n\nPlease remove it to see the preview.", True
+                f"{e}\n\nRemove that character to see the preview.", True
             )
         except Exception as e:  # noqa: BLE001
             self.preview_failed.emit(str(e), False)
@@ -423,10 +376,9 @@ class ImageWorker(QObject):
             self.finished.emit(image_path, width, height, start)
         except PILImage.DecompressionBombError:
             self.failed.emit(
-                "Whoa, that's a massive image!\n\n"
-                "The text you entered is so long that the generated image exceeds the system's maximum pixel limit. "
-                "Computers have a hard cap on how wide or tall an image can be.\n\n"
-                "To fix this, try shortening your text.",
+                "This image is too large to generate.\n\n"
+                "The text creates an image past the system's pixel limit. "
+                "Try shortening the text or using a smaller image size.",
                 False,
             )
         except FileNotFoundError as e:
@@ -457,7 +409,7 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(
             QIcon(str(PROJECT_ROOT / "Assets" / "Icons" / "Raubtier.ico"))
         )
-        self.resize(760, 720)
+        self._fit_initial_size()
         desktop = QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.DesktopLocation
         )
@@ -480,13 +432,21 @@ class MainWindow(QMainWindow):
             )
             self._theme_follower_connected = True
 
+    def _fit_initial_size(self):
+        width, height = INITIAL_WINDOW_SIZE.width(), INITIAL_WINDOW_SIZE.height()
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            width = min(width, max(560, available.width() - INITIAL_SCREEN_MARGIN))
+            height = min(height, max(480, available.height() - INITIAL_SCREEN_MARGIN))
+        self.resize(width, height)
 
-    def _on_system_theme_changed(self, _scheme):
+    def _on_system_theme_changed(self, scheme):
         saved = load_config("theme")
         if self._closed or (isinstance(saved, str) and saved in theme_list):
             return
-        set_theme()
-        self._sync_theme_menu(resolve_auto_theme())
+        set_theme(scheme=scheme)
+        self._sync_theme_menu(resolve_auto_theme(scheme))
         self.highlighter.update_theme(QApplication.palette())
         self._update_native_chrome()
 
@@ -642,10 +602,15 @@ class MainWindow(QMainWindow):
         self.schedule_preview_update()
 
         for first, second in (
-            (self.text_input, self.font_select),
+            (self.text_input, self.clear_button),
+            (self.clear_button, self.font_select),
             (self.font_select, self.color_select),
             (self.color_select, self.supported_btn),
-            (self.supported_btn, self.scale_select),
+            (self.supported_btn, self.zoom_slider),
+            (self.zoom_slider, self.zoom_fit_btn),
+            (self.zoom_fit_btn, self.zoom_native_btn),
+            (self.zoom_native_btn, self.output_group),
+            (self.output_group, self.scale_select),
             (self.scale_select, self.compress_option),
             (self.compress_option, self.compress_level_slider),
             (self.compress_level_slider, self.browse_btn),
@@ -661,10 +626,11 @@ class MainWindow(QMainWindow):
         text_layout = QVBoxLayout(text_group)
 
         self.text_input = QPlainTextEdit()
+        self.text_input.setAccessibleName("Text")
         self.text_input.setPlaceholderText("Enter your text here...")
         self.text_input.setMaximumHeight(TEXT_INPUT_MAX_HEIGHT)
         self.text_input.setToolTip(
-            "Type the text to render. Press Enter for a new line."
+            "Enter the text to draw. Press Enter for a new line."
         )
         self.text_input.textChanged.connect(self.schedule_char_count_update)
         text_layout.addWidget(self.text_input)
@@ -675,9 +641,10 @@ class MainWindow(QMainWindow):
 
         self.unsupported_hint = ElidedLabel()
         self.unsupported_hint.setAlignment(Qt.AlignCenter)
-        self.unsupported_hint.setStyleSheet(
-            "color: palette(bright-text); font-style: italic;"
+        _apply_italic(
+            self.unsupported_hint, QPalette.ColorRole.BrightText, bold=True
         )
+        self.unsupported_hint.setVisible(False)
 
         self.text_info_layout = QHBoxLayout()
         self.char_count_label = QLabel("Characters: 0")
@@ -690,6 +657,7 @@ class MainWindow(QMainWindow):
 
         self.clear_button = QPushButton("Clear")
         self.clear_button.setToolTip("Clear the text.")
+        self.clear_button.setAccessibleName("Clear text")
         self.clear_button.clicked.connect(self.text_input.clear)
         self.clear_button.setEnabled(False)
         self.text_info_layout.addWidget(self.clear_button)
@@ -698,31 +666,57 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(text_group)
 
     def _build_preview_section(self, main_layout):
-        self.preview_group = preview_group = QGroupBox("Font & Preview")
+        self.preview_group = preview_group = QGroupBox("Font and Preview")
         preview_layout = QVBoxLayout(preview_group)
-        preview_layout.setSpacing(12)
+        preview_layout.setSpacing(10)
 
         picker_row = QHBoxLayout()
-        picker_row.addWidget(QLabel("Font:"))
+        picker_row.setSpacing(8)
+        self.font_label = QLabel("Font:")
+        picker_row.addWidget(self.font_label)
         self.font_select = QComboBox()
+        self.font_select.setAccessibleName("Font")
+        self.font_select.setMinimumContentsLength(10)
+        self.font_select.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
         self.font_select.addItems(map(str, get_font_ids()))
         self.font_select.setToolTip(
-            "Metal Slug font style. Font 5 supports uppercase letters only."
+            "Metal Slug font style. Font 5 has uppercase letters only."
         )
         self.font_select.currentIndexChanged.connect(self.update_colors)
         self._populate_font_preview_icons()
         picker_row.addWidget(self.font_select)
+        self.font_label.setBuddy(self.font_select)
 
-        picker_row.addWidget(QLabel("Color:"))
+        self.color_label = QLabel("Color:")
+        picker_row.addWidget(self.color_label)
         self.color_select = QComboBox()
-        self.color_select.setToolTip("Color variant of the selected font.")
+        self.color_select.setAccessibleName("Color")
+        self.color_select.setMinimumContentsLength(8)
+        self.color_select.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.color_select.setToolTip("Color palette for the selected font.")
         picker_row.addWidget(self.color_select)
+        self.color_label.setBuddy(self.color_select)
         picker_row.addStretch()
+
+        self.supported_btn = ViewSupportedButton(self)
+        self.supported_btn.setToolTip(
+            "See which characters and symbols the selected font supports."
+        )
+        picker_row.addWidget(self.supported_btn)
         preview_layout.addLayout(picker_row)
 
-        self.font5_warning = ChromaWarningLabel(
-            "Font 5 only supports uppercase letters. "
-            "Your text will be automatically converted to UPPERCASE."
+        self.font5_warning = QLabel(
+            "Font 5 only has uppercase letters, so your text will be "
+            "converted to UPPERCASE."
+        )
+        self.font5_warning.setAlignment(Qt.AlignCenter)
+        self.font5_warning.setWordWrap(True)
+        _apply_italic(
+            self.font5_warning, QPalette.ColorRole.BrightText, bold=True
         )
         self.font5_warning.setVisible(False)
         preview_layout.addWidget(self.font5_warning)
@@ -732,13 +726,17 @@ class MainWindow(QMainWindow):
             max(PREVIEW_MIN_HEIGHT, self.fontMetrics().height() * 8)
         )
         self.preview_scroll.setToolTip(
-            "Live preview. Ctrl + mouse wheel to zoom, drag to pan."
+            "Live preview. Hold Ctrl and scroll to zoom, or drag to pan."
         )
+        self.preview_scroll.setBackgroundRole(QPalette.ColorRole.Base)
+        self.preview_scroll.viewport().setBackgroundRole(QPalette.ColorRole.Base)
         self.preview_scroll.zoom_changed.connect(self._on_zoom_changed_external)
 
         self.preview_label = QLabel()
         self.preview_label.setAlignment(Qt.AlignCenter)
         self.preview_label.setMargin(PREVIEW_LABEL_MARGIN)
+        self.preview_label.setBackgroundRole(QPalette.ColorRole.Base)
+        self.preview_label.setAutoFillBackground(True)
         self.preview_label.setText("Loading preview...")
         self.preview_scroll.setWidget(self.preview_label)
 
@@ -754,40 +752,44 @@ class MainWindow(QMainWindow):
 
         preview_layout.addWidget(self.preview_scroll)
 
-        status_row = QHBoxLayout()
-        self.supported_btn = ViewSupportedButton(self)
-        self.supported_btn.setToolTip(
-            "Shows exactly which characters and symbols the selected font supports."
+        preview_hint = ElidedLabel("Tip: Ctrl + wheel zooms; drag pans")
+        preview_hint.setToolTip(
+            "Hold Ctrl and scroll over the preview to zoom, or drag to pan."
         )
-        status_row.addWidget(self.supported_btn)
-        status_row.addStretch()
+        _apply_italic(preview_hint)
 
-        status_row.addWidget(QLabel("Zoom:"))
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+        status_row.addWidget(preview_hint, 1)
+
+        self.zoom_label_title = QLabel("Zoom:")
+        status_row.addWidget(self.zoom_label_title)
         self.zoom_slider = QSlider(Qt.Horizontal)
+        self.zoom_slider.setAccessibleName("Preview zoom")
         self.zoom_slider.setRange(ZOOM_MIN, ZOOM_MAX)
         self.zoom_slider.setValue(ZOOM_DEFAULT)
         self.zoom_slider.setFixedWidth(ZOOM_SLIDER_WIDTH)
         self.zoom_slider.setToolTip(
-            "Preview zoom. Ctrl + mouse wheel over the preview works too."
+            "Preview zoom. You can also hold Ctrl and scroll over the preview."
         )
         self.zoom_slider.valueChanged.connect(self._on_zoom_changed)
         status_row.addWidget(self.zoom_slider)
+        self.zoom_label_title.setBuddy(self.zoom_slider)
 
         self.zoom_label = QLabel(f"{ZOOM_DEFAULT}%")
+        self.zoom_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.zoom_label.setFixedWidth(
-            max(40, self.fontMetrics().horizontalAdvance("100%") + 12)
+            max(44, self.fontMetrics().horizontalAdvance("100%") + 12)
         )
         status_row.addWidget(self.zoom_label)
 
         self.zoom_fit_btn = QPushButton("Fit")
-        self.zoom_fit_btn.setToolTip(
-            "Scale the preview so the whole image fits the available space."
-        )
+        self.zoom_fit_btn.setToolTip("Fit the whole image in the preview.")
         self.zoom_fit_btn.clicked.connect(self.fit_preview)
         status_row.addWidget(self.zoom_fit_btn)
 
         self.zoom_native_btn = QPushButton("1:1")
-        self.zoom_native_btn.setToolTip("Reset the preview to native size (1:1).")
+        self.zoom_native_btn.setToolTip("Show the image at 100%.")
         self.zoom_native_btn.clicked.connect(self._reset_zoom_native)
         status_row.addWidget(self.zoom_native_btn)
 
@@ -800,8 +802,7 @@ class MainWindow(QMainWindow):
         self.output_group.setCheckable(True)
         self.output_group.setChecked(False)
         self.output_group.setToolTip(
-            "Image size and PNG compression. The defaults are recommended "
-            "for most users."
+            "Image size and PNG compression. The defaults work well for most images."
         )
         self.output_group.toggled.connect(self._on_output_group_toggled)
 
@@ -811,42 +812,50 @@ class MainWindow(QMainWindow):
 
         grid = QGridLayout(self.output_content)
         grid.setHorizontalSpacing(FORM_LAYOUT_H_SPACING)
+        grid.setVerticalSpacing(8)
 
-        grid.addWidget(QLabel("Image size:"), 0, 0)
+        self.scale_label = QLabel("Image size:")
+        grid.addWidget(self.scale_label, 0, 0)
         self.scale_select = QComboBox()
+        self.scale_select.setAccessibleName("Image size")
         self.scale_select.addItems(["1x (Native)", "2x", "3x", "4x"])
         self.scale_select.setToolTip(
-            "Make the exported image larger. 1x matches the game's native resolution."
+            "Export at a larger size. 1x matches the game's native resolution."
         )
         self.scale_select.currentIndexChanged.connect(self._apply_zoom_to_preview)
-        grid.addWidget(self.scale_select, 0, 1)
+        grid.addWidget(self.scale_select, 0, 1, Qt.AlignLeft)
+        self.scale_label.setBuddy(self.scale_select)
 
         self.compress_option = QCheckBox("Compress PNG")
         self.compress_option.setChecked(True)
         self.compress_option.setToolTip(
-            "Recommended. Shrinks the PNG file size with no visible quality "
-            "loss. Turn off to save images faster."
+            "Shrinks the PNG file without changing how it looks. "
+            "Turn this off to save faster."
         )
         self.compress_option.toggled.connect(self.toggle_compression_options)
         grid.addWidget(self.compress_option, 1, 0)
 
         self.level_layout = QHBoxLayout()
         self.level_layout.setSpacing(8)
-        self.level_layout.addWidget(QLabel("Amount:"))
+        self.compress_level_title = QLabel("Compression level:")
+        self.level_layout.addWidget(self.compress_level_title)
         self.compress_level_slider = QSlider(Qt.Horizontal)
+        self.compress_level_slider.setAccessibleName("Compression level")
         self.compress_level_slider.setRange(COMPRESS_SLIDER_MIN, COMPRESS_SLIDER_MAX)
         self.compress_level_slider.setValue(DEFAULT_COMPRESS_LEVEL)
         self.compress_level_slider.setTickPosition(QSlider.TicksBelow)
         self.compress_level_slider.setTickInterval(COMPRESS_SLIDER_TICK_INTERVAL)
         self.compress_level_slider.setToolTip(
-            "Slide left for faster saving and a larger file, right for a "
-            "smaller file and slower saving. 6 (balanced) is recommended."
+            "Left saves faster and makes a larger file. Right makes a smaller "
+            "file but saves slower. 6 is a good balance."
         )
         self.compress_level_slider.valueChanged.connect(
             self.update_compress_level_label
         )
+        self.compress_level_title.setBuddy(self.compress_level_slider)
 
         self.compress_level_label = QLabel(str(DEFAULT_COMPRESS_LEVEL))
+        self.compress_level_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.compress_level_label.setFixedWidth(
             max(
                 COMPRESS_LEVEL_LABEL_WIDTH,
@@ -855,27 +864,30 @@ class MainWindow(QMainWindow):
         )
 
         self.compress_hint_label = QLabel()
-        self.compress_hint_label.setStyleSheet("font-style: italic;")
+        _apply_italic(self.compress_hint_label)
         self.update_compress_level_label(DEFAULT_COMPRESS_LEVEL)
 
-        self.level_layout.addWidget(self.compress_level_slider)
+        self.level_layout.addWidget(self.compress_level_slider, 1)
         self.level_layout.addWidget(self.compress_level_label)
         self.level_layout.addWidget(self.compress_hint_label)
         self.level_layout.addStretch()
 
         grid.addLayout(self.level_layout, 1, 1)
+        grid.setColumnStretch(1, 1)
 
         self.output_content.setVisible(False)
         main_layout.addWidget(self.output_group)
 
     def _build_save_row(self, main_layout):
         save_row = QHBoxLayout()
+        save_row.setSpacing(10)
         self.save_location_label = QLabel("Save location: Desktop (default)")
         self.update_save_location_display()
         save_row.addWidget(self.save_location_label, 1)
 
         self.browse_btn = QPushButton("Change…")
-        self.browse_btn.setToolTip("Choose where generated images are saved.")
+        self.browse_btn.setAccessibleName("Change save location")
+        self.browse_btn.setToolTip("Choose where images are saved.")
         self.browse_btn.clicked.connect(self.select_save_path)
         save_row.addWidget(self.browse_btn)
         main_layout.addLayout(save_row)
@@ -883,23 +895,28 @@ class MainWindow(QMainWindow):
     def _build_action_row(self, main_layout):
         self.generate_btn = QPushButton("Generate Image")
         self.generate_btn.setToolTip(
-            "Render the text and save it as a PNG to the save location."
+            "Turn the text into a PNG and save it to the save location (Ctrl+Return)."
         )
         self.generate_btn.setMinimumHeight(GENERATE_BUTTON_MIN_HEIGHT)
+        generate_font = self.generate_btn.font()
+        generate_font.setBold(True)
+        self.generate_btn.setFont(generate_font)
+        self.generate_btn.setShortcut(QKeySequence("Ctrl+Return"))
         self.generate_btn.clicked.connect(self.generate_image)
         self.generate_btn.setEnabled(False)
         self.generate_btn.setDefault(True)
 
         self.advanced_btn = QPushButton("Advanced Editor…")
         self.advanced_btn.setToolTip(
-            "Fine-tune the image before saving: drag, scale, rotate and "
-            "replace individual characters."
+            "Adjust the image before saving: move, scale, rotate or replace "
+            "individual characters."
         )
         self.advanced_btn.setMinimumHeight(GENERATE_BUTTON_MIN_HEIGHT)
         self.advanced_btn.clicked.connect(self.open_advanced_editor)
         self.advanced_btn.setEnabled(False)
 
         action_row = QHBoxLayout()
+        action_row.setSpacing(10)
         action_row.addWidget(self.generate_btn, 1)
         action_row.addWidget(self.advanced_btn)
         main_layout.addLayout(action_row)
@@ -1055,9 +1072,9 @@ class MainWindow(QMainWindow):
             or width * height > PREVIEW_MAX_PIXELS
         ):
             self._set_preview_error(
-                "Preview is too large to display!\n"
-                "The image is perfectly fine, but it exceeds the limits for live previews.\n"
-                "It will still generate successfully."
+                "Preview is too large to display.\n"
+                "The image itself is fine; it just exceeds the live preview limit.\n"
+                "The PNG will still save normally."
             )
             return
 
@@ -1128,7 +1145,7 @@ class MainWindow(QMainWindow):
         if self._closed:
             return
         if not self._flush_preview_queue():
-            self._set_preview_error(f"Preview unavailable.\n\nError: {message}")
+            self._set_preview_error(f"Couldn't load the preview.\n\n{message}")
             if reveal_supported_button:
                 self.supported_btn.reveal()
 
@@ -1146,8 +1163,10 @@ class MainWindow(QMainWindow):
             self.unsupported_hint.setText(
                 f"{bad} {noun} not supported by this font and will be skipped"
             )
+            self.unsupported_hint.setVisible(True)
         else:
             self.unsupported_hint.setText("")
+            self.unsupported_hint.setVisible(False)
 
     def update_save_location_display(self):
         folder_name = self.save_path.name
@@ -1170,10 +1189,10 @@ class MainWindow(QMainWindow):
 
     def _ask_save_location(self):
         msg_box = QMessageBox(self)
-        msg_box.setWindowTitle("Welcome to MetalSlugFontReborn!")
+        msg_box.setWindowTitle("Save Location")
         msg_box.setText(
-            "Your images will be saved to your Desktop by default.\n\n"
-            "Would you like to choose a different folder?"
+            f"Images are currently saved to:\n{self.save_path}\n\n"
+            "Choose a different folder?"
         )
         msg_box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         msg_box.setDefaultButton(QMessageBox.No)
@@ -1188,7 +1207,9 @@ class MainWindow(QMainWindow):
         menubar = self.menuBar()
 
         file_menu = menubar.addMenu("File")
-        file_menu.addAction("Exit").triggered.connect(self.close)
+        exit_action = file_menu.addAction("Exit")
+        exit_action.setShortcut(QKeySequence("Ctrl+Q"))
+        exit_action.triggered.connect(self.close)
 
         theme_menu = menubar.addMenu("Themes")
         saved_theme = load_config("theme")
@@ -1208,18 +1229,18 @@ class MainWindow(QMainWindow):
         )
         help_menu.addAction("About Qt").triggered.connect(QApplication.aboutQt)
         help_menu.addSeparator()
-        help_menu.addAction("Keyboard Shortcuts").triggered.connect(
-            self._show_shortcuts_dialog
-        )
+        shortcuts_action = help_menu.addAction("Keyboard Shortcuts")
+        shortcuts_action.setShortcut(QKeySequence("F1"))
+        shortcuts_action.triggered.connect(self._show_shortcuts_dialog)
 
     def _show_shortcuts_dialog(self):
         dialog = QDialog(self)
         dialog.setWindowTitle("Keyboard Shortcuts")
-        dialog.setMinimumWidth(420)
+        dialog.setMinimumWidth(460)
 
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(16)
+        layout.setSpacing(14)
 
         title = QLabel("Keyboard Shortcuts")
         title_font = title.font()
@@ -1229,27 +1250,28 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
 
         shortcuts = [
-            ("Enter / Return", "Insert a new line in the text area"),
-            ("Ctrl + Mouse Wheel", "Zoom in/out on the preview"),
-            ("Mouse Drag", "Pan the image in the preview"),
+            ("Enter / Return", "Add a new line in the text box"),
+            ("Ctrl + Return", "Generate and save the image"),
+            ("Ctrl + Mouse Wheel", "Zoom the preview"),
+            ("Mouse Drag", "Pan the preview"),
+            ("Ctrl + Q", "Close the app"),
+            ("F1", "Show this list"),
         ]
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(20)
-        grid.setVerticalSpacing(10)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(8)
         grid.setColumnStretch(1, 1)
 
+        key_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        key_font.setBold(True)
         for row, (keys, desc) in enumerate(shortcuts):
             key_label = QLabel(keys)
-            key_font = key_label.font()
-            key_font.setBold(True)
             key_label.setFont(key_font)
-            key_label.setStyleSheet(
-                "background-color: rgba(127, 127, 127, 0.15);"
-                "border-radius: 4px;"
-                "padding: 4px 8px;"
-            )
             key_label.setAlignment(Qt.AlignCenter)
+            key_label.setFrameShape(QFrame.StyledPanel)
+            key_label.setFrameShadow(QFrame.Plain)
+            key_label.setMargin(6)
 
             desc_label = QLabel(desc)
             desc_label.setWordWrap(True)
@@ -1265,16 +1287,16 @@ class MainWindow(QMainWindow):
         layout.addWidget(separator)
 
         note = QLabel(
-            "Note: Enter inserts a newline in the text field. "
-            'Use the "Generate Image" button to create your image.'
+            "Enter adds a new line in the text box. "
+            "Use Ctrl + Return or click Generate Image to save a PNG."
         )
         note.setWordWrap(True)
-        note.setStyleSheet("color: palette(link); font-style: italic;")
+        _apply_italic(note)
         layout.addWidget(note)
 
         button_box = QDialogButtonBox(QDialogButtonBox.Ok)
+        button_box.button(QDialogButtonBox.Ok).setText("Close")
         button_box.accepted.connect(dialog.accept)
-        button_box.button(QDialogButtonBox.Ok).setDefault(True)
         layout.addWidget(button_box)
 
         dialog.exec()
@@ -1311,7 +1333,7 @@ class MainWindow(QMainWindow):
             self.save_path = Path(path)
             self.update_save_location_display()
             QMessageBox.information(
-                self, "Save Location Updated", f"Images will now be saved to:\n{path}"
+                self, "Save Location Changed", f"Images will now be saved to:\n{path}"
             )
 
     def _collect_params(self):
@@ -1338,8 +1360,8 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("Not Supported by This Font")
         box.setText(
-            "None of the characters you typed are supported by this font. "
-            "Open the supported characters list to see what it can render."
+            "This font doesn't support any of the characters you typed. "
+            "Check the supported characters list to see what it can render."
         )
         view_button = box.addButton("View Supported Characters", QMessageBox.AcceptRole)
         box.addButton(QMessageBox.Close)
@@ -1383,7 +1405,7 @@ class MainWindow(QMainWindow):
             return
         except Exception as e:  # noqa: BLE001
             QMessageBox.critical(
-                self, "Editor Error", f"The editor could not be opened:\n{e}"
+                self, "Editor Error", f"The editor couldn't open:\n{e}"
             )
             return
         finally:
@@ -1434,19 +1456,18 @@ class MainWindow(QMainWindow):
         try:
             size = readable_size(path.stat().st_size)
             message = (
-                "Successfully generated image!\n\n"
-                f"Image saved at: {path}\n"
+                f"Image saved to:\n{path}\n\n"
                 f"Dimensions: {width} x {height} pixels\n"
                 f"File size: {size}\n"
-                f"Time taken: {time() - start_time:.3f} seconds"
+                f"Time: {time() - start_time:.3f} seconds"
             )
             if self._last_skipped:
-                message += "\n\nSkipped, not supported by this font: " + " ".join(
+                message += "\n\nSkipped (not supported by this font): " + " ".join(
                     self._last_skipped
                 )
 
             msg_box = QMessageBox(self)
-            msg_box.setWindowTitle("Success")
+            msg_box.setWindowTitle("Image Saved")
             msg_box.setText(message)
             msg_box.setIcon(QMessageBox.Information)
 
@@ -1467,14 +1488,14 @@ class MainWindow(QMainWindow):
 
             if clicked == folder_button:
                 QMessageBox.information(
-                    self, "Save Location", f"The image is located at:\n{path}"
+                    self, "Image Location", f"The image is in:\n{path}"
                 )
                 return
 
             retry = QMessageBox(self)
-            retry.setWindowTitle("Could not open image")
+            retry.setWindowTitle("Could Not Open Image")
             retry.setText(
-                f"The system could not display:\n{path}\n\n"
+                f"Couldn't open:\n{path}\n\n"
                 "Open the folder that contains it instead?"
             )
             retry.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
@@ -1483,12 +1504,12 @@ class MainWindow(QMainWindow):
                 path.parent
             ):
                 QMessageBox.information(
-                    self, "Save Location", f"The image is located at:\n{path}"
+                    self, "Image Location", f"The image is in:\n{path}"
                 )
 
         except OSError as e:
             QMessageBox.critical(
-                self, "Error", f"Failed to read generated image metadata:\n{e!s}"
+                self, "Error", f"Couldn't read the saved image details:\n{e!s}"
             )
 
     @Slot(str, bool)
