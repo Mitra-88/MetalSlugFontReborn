@@ -24,6 +24,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FONTS_BASE_DIR = PROJECT_ROOT / "Assets" / "Fonts"
 
 _CHAR_IMAGE_CACHE = {}
+_CHAR_PATH_CACHE = {}
 _CHARSET_CACHE = {}
 _INVERSE_SYMBOLS = {name: char for char, name in special_characters.items()}
 
@@ -109,24 +110,38 @@ def get_character_path(character, font_paths):
         return None
 
     if character.islower():
-        path = font_paths["letters"] / "Lower-Case" / f"{character}.png"
+        root = font_paths["letters"]
+        folder = "Lower-Case"
+        name = character
     elif character.isupper():
-        path = font_paths["letters"] / "Upper-Case" / f"{character}.png"
+        root = font_paths["letters"]
+        folder = "Upper-Case"
+        name = character
     elif character.isdigit():
-        path = font_paths["numbers"] / f"{character}.png"
+        root = font_paths["numbers"]
+        folder = None
+        name = character
     elif character in special_characters:
-        path = font_paths["symbols"] / f"{special_characters[character]}.png"
+        root = font_paths["symbols"]
+        folder = None
+        name = special_characters[character]
     else:
         raise FileNotFoundError(
             f"Character '{character}' is not available in the selected font."
         )
 
+    key = (root, character)
+    cached = _CHAR_PATH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    filename = f"{name}.png"
+    path = root / folder / filename if folder else root / filename
     if not path.is_file():
         raise FileNotFoundError(
             f"Character '{character}' has no sprite asset ({path}) "
             "and is not supported by this font."
         )
-
+    _CHAR_PATH_CACHE[key] = path
     return path
 
 
@@ -160,49 +175,67 @@ def layout_characters(
 ):
     if char_images is None:
         char_images = {}
+    char_sizes = {}
 
     def sprite_for(char):
         if char not in char_images:
             char_images[char] = create_character_image(char, font_paths)
-        return char_images[char]
+        img = char_images[char]
+        size = char_sizes.get(char)
+        if size is None:
+            size = img.size
+            char_sizes[char] = size
+        return img, size
 
     lines = split_into_lines(text)
     line_layouts = []
     max_width = 0
 
     for line in lines:
-        sprites = [sprite_for(char) for char in line]
-        line_width = sum(img.width for img in sprites)
+        sprites = []
+        sizes = []
+        for char in line:
+            img, size = sprite_for(char)
+            sprites.append(img)
+            sizes.append(size)
+        line_width = 0
+        line_height = 0
+        for width, height in sizes:
+            line_width += width
+            line_height = max(line_height, height)
         if sprites:
             line_width += letter_spacing * (len(sprites) - 1)
-        line_height = max((img.height for img in sprites), default=0)
         if not line.strip():
             line_height = EMPTY_LINE_HEIGHT
-        line_layouts.append((line, sprites, line_width, line_height))
+        line_layouts.append((line, sprites, sizes, line_width, line_height))
         max_width = max(max_width, line_width)
 
     canvas_width = max(max_width, 1)
     placements = []
     y = 0
+    top = baseline == "top"
+    center = baseline == "center"
+    align_center = align == "center"
+    align_right = align == "right"
 
-    for i, (line, sprites, line_width, line_height) in enumerate(line_layouts):
-        if align == "center":
+    for i, (line, sprites, sizes, line_width, line_height) in enumerate(line_layouts):
+        if align_center:
             x = (canvas_width - line_width) // 2
-        elif align == "right":
+        elif align_right:
             x = canvas_width - line_width
         else:
             x = 0
 
-        for char, img in zip(line, sprites):
-            if baseline == "top":
+        for char, img, (width, height) in zip(line, sprites, sizes):
+            if top:
                 char_y = y
-            elif baseline == "center":
-                char_y = y + (line_height - img.height) // 2
+            elif center:
+                char_y = y + (line_height - height) // 2
             else:
-                char_y = y + line_height - img.height
+                char_y = y + line_height - height
             if not char.isspace():
                 placements.append((char, img, x, char_y))
-            x += img.width + letter_spacing
+            x += width + letter_spacing
 
         y += line_height
         if i < len(line_layouts) - 1:
@@ -226,8 +259,17 @@ def generate_image(
 ):
     placements, (width, height) = layout_characters(text, font_paths)
     final_image = Image.new(IMAGE_MODE, (width, height), TRANSPARENT_COLOR)
+    core_paste = final_image.im.paste
     for _char, img, x, y in placements:
-        final_image.paste(img, (x, y), img)
+        if img.mode == IMAGE_MODE:
+            sprite_width, sprite_height = img.size
+            core_paste(
+                img.im,
+                (x, y, x + sprite_width, y + sprite_height),
+                img.im,
+            )
+        else:
+            final_image.paste(img, (x, y), img)
 
     if scale > 1:
         final_image = final_image.resize(
