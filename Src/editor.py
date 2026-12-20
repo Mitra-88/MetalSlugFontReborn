@@ -17,6 +17,7 @@ from PySide6.QtGui import (
     QIntValidator,
     QKeySequence,
     QPainter,
+    QPainterPath,
     QPalette,
     QPen,
     QPixmap,
@@ -63,7 +64,6 @@ from image_generation import (
     get_font_paths,
     layout_characters,
 )
-from rotsprite import QUALITY_CLEANEDGE as QUALITY_CLEANEDGE_ROTATION
 from rotsprite import QUALITY_NEAREST as QUALITY_NEAREST_ROTATION
 from rotsprite import QUALITY_ROTSPRITE
 from rotsprite import rotate as rotsprite_rotate
@@ -128,6 +128,8 @@ SNAP_SPACING_GUIDE_COLOR = "#ff9500"
 CHECKER_PX = 8
 CHECKER_MIN_SCREEN_PX = 3
 CHECKER_TINT = 0.16
+TRANSPARENCY_GRID_SCALE = 1.5
+TRANSPARENCY_GRID_EXTEND_STEP = 100
 
 MARQUEE_DASH = (4.0, 3.0)
 MARQUEE_ANT_MS = 120
@@ -465,7 +467,7 @@ def render_character(
         alpha = img.getchannel("A").point(lambda value: value * opacity // 100)
         img = Image.merge("RGBA", (*img.split()[:3], alpha))
     if rotation:
-        if rotation % 90 == 0 or fast_rotate:
+        if fast_rotate and rotation % 90:
             img = img.rotate(-rotation, expand=True)
         else:
             img = rotsprite_rotate(img, rotation, quality)
@@ -473,9 +475,11 @@ def render_character(
 
 
 def unrotated_render_size(sprite, scale_pct, stretch_x, stretch_y):
+    factor_x = scale_pct * stretch_x / 10000.0
+    factor_y = scale_pct * stretch_y / 10000.0
     return (
-        max(1, int(sprite.width * scale_pct * stretch_x / 10000.0)),
-        max(1, int(sprite.height * scale_pct * stretch_y / 10000.0)),
+        max(1, int(sprite.width * factor_x)),
+        max(1, int(sprite.height * factor_y)),
     )
 
 
@@ -510,25 +514,30 @@ def render_job(sprite, key, quality):
 
 
 class RenderDispatcher(QObject):
-    render_ready = Signal(object, object, object, object)
+    render_ready = Signal(object, object, object, object, object)
 
     def __init__(self, parent):
         super().__init__(parent)
         self.render_ready.connect(self._on_rendered)
         self._jobs = queue.Queue()
+        self._cancelled = threading.Event()
         self._thread = threading.Thread(target=self._work, daemon=True)
         self._thread.start()
 
     def request(self, item, key):
+        if self._cancelled.is_set():
+            return
         self._jobs.put((item, item.sprite, key, item.rotation_quality))
 
     def _work(self):
-        while True:
+        while not self._cancelled.is_set():
             job = self._jobs.get()
             if job is None:
                 return
             jobs = {id(job[0]): job}
             while True:
+                if self._cancelled.is_set():
+                    return
                 try:
                     job = self._jobs.get_nowait()
                 except queue.Empty:
@@ -537,21 +546,26 @@ class RenderDispatcher(QObject):
                     return
                 jobs[id(job[0])] = job
             for item, sprite, key, quality in jobs.values():
+                if self._cancelled.is_set():
+                    return
                 rendered = render_job(sprite, key, quality)
-                if rendered is None:
+                if rendered is None or self._cancelled.is_set():
                     continue
                 try:
-                    self.render_ready.emit(item, sprite, key, rendered)
+                    self.render_ready.emit(item, sprite, key, rendered, quality)
                 except RuntimeError:
                     return
 
-    def _on_rendered(self, item, sprite, key, rendered):
+    def _on_rendered(self, item, sprite, key, rendered, quality):
+        if self._cancelled.is_set():
+            return
         try:
-            item.apply_rendered(sprite, key, rendered)
+            item.apply_rendered(sprite, key, rendered, quality)
         except RuntimeError:
             pass
 
     def shutdown(self):
+        self._cancelled.set()
         self._jobs.put(None)
         self._thread.join(timeout=0.5)
 
@@ -592,6 +606,7 @@ class CharItem(QGraphicsPixmapItem):
         self._pix_cache = {}
         self._hue_cache = {}
         self._pending_center = None
+        self._pending_origin = None
         self._pixmap_scale = self.scale_pct
         self.rotation_quality = QUALITY_ROTSPRITE
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable)
@@ -620,6 +635,7 @@ class CharItem(QGraphicsPixmapItem):
             self.saturation,
             self.brightness,
             self.contrast,
+            self.rotation_quality,
         )
 
     def apply_state(self, state):
@@ -627,6 +643,8 @@ class CharItem(QGraphicsPixmapItem):
         if scene is not None:
             scene.invalidate_bounds()
         self._pending_center = None
+        self._pending_origin = None
+        old_quality = self.rotation_quality
         (
             self.dx,
             self.dy,
@@ -647,21 +665,52 @@ class CharItem(QGraphicsPixmapItem):
             self.saturation,
             self.brightness,
             self.contrast,
+            self.rotation_quality,
         ) = state
         if char != self.char or color_variant != self.color_variant:
             self.color_variant = color_variant
             self.set_character(char)
+        elif self.rotation_quality != old_quality:
+            self._pix_cache.clear()
         self.setZValue(z_value)
         self.setVisible(visible)
         self.update_pixmap()
 
+    def set_rotation_centered(self, rotation):
+        if (
+            self._pending_center is not None
+            and (self.dx, self.dy) == self._pending_origin
+        ):
+            center_x = self._pending_center.x()
+            center_y = self._pending_center.y()
+        else:
+            ratio = self.scale_pct / (self._pixmap_scale or self.scale_pct)
+            width = self.pixmap().width() * ratio
+            height = self.pixmap().height() * ratio
+            center_x = self.base_x + self.dx + width / 2
+            center_y = self.base_y + self.dy + height / 2
+        self.rotation = rotation
+        self._pending_center = QPointF(center_x, center_y)
+        self._pending_origin = None
+        self.update_pixmap()
+        width = self.pixmap().width()
+        height = self.pixmap().height()
+        self.dx = round(center_x - width / 2 - self.base_x)
+        self.dy = round(center_y - height / 2 - self.base_y)
+        if self._pending_center is None:
+            self._pending_origin = None
+        else:
+            self._pending_origin = (self.dx, self.dy)
+        self._place()
+
     def set_character(self, char):
+        sprite = self._sprite_provider(char, self.color_variant).convert("RGBA")
         self.char = char
-        self.sprite = self._sprite_provider(char, self.color_variant).convert(
-            "RGBA"
-        )
+        self.sprite = sprite
         self._pix_cache.clear()
         self._hue_cache.clear()
+        self._pending_center = None
+        self._pending_origin = None
 
     def _appearance_neutral(self):
         return (
@@ -735,28 +784,45 @@ class CharItem(QGraphicsPixmapItem):
             appearance_pending = not self._appearance_neutral() and (
                 self._appearance_key() not in self._hue_cache
             )
+            if self.rotation % 90:
+                needs_preview = True
+            elif appearance_pending:
+                width, height = unrotated_render_size(
+                    self.sprite, self.scale_pct, self.stretch_x, self.stretch_y
+                )
+                if self.rotation % 360:
+                    if self.rotation % 180:
+                        width, height = height, width
+                    width, height = width + 1, height + 1
+                needs_preview = (
+                    self.pixmap().width(),
+                    self.pixmap().height(),
+                ) != (width, height)
+            else:
+                needs_preview = False
             if self._dispatcher is not None and (
-                self.rotation % 90 or appearance_pending
+                needs_preview or appearance_pending
             ):
-                self._set_pixmap(
-                    QPixmap.fromImage(
-                        ImageQt.ImageQt(
-                            render_character(
-                                self.tinted_sprite(),
-                                key[0],
-                                key[1],
-                                self.rotation_quality,
-                                key[2],
-                                key[3],
-                                key[4],
-                                key[5],
-                                opacity=key[6],
-                                fast_rotate=True,
+                if needs_preview:
+                    self._set_pixmap(
+                        QPixmap.fromImage(
+                            ImageQt.ImageQt(
+                                render_character(
+                                    self.tinted_sprite(),
+                                    key[0],
+                                    key[1],
+                                    self.rotation_quality,
+                                    key[2],
+                                    key[3],
+                                    key[4],
+                                    key[5],
+                                    opacity=key[6],
+                                    fast_rotate=True,
+                                )
                             )
                         )
                     )
-                )
-                self._after_pixmap_change()
+                    self._after_pixmap_change()
                 self._dispatcher.request(self, key)
                 return
             rendered = render_character(
@@ -775,14 +841,30 @@ class CharItem(QGraphicsPixmapItem):
             self._pix_cache[key] = rendered
         qimage = ImageQt.ImageQt(rendered)
         self._set_pixmap(QPixmap.fromImage(qimage))
+        self._apply_pending_center(rendered)
         self._after_pixmap_change()
+
+    def _apply_pending_center(self, rendered):
+        center = self._pending_center
+        origin = self._pending_origin
+        self._pending_center = None
+        self._pending_origin = None
+        if center is None:
+            return
+        if origin is not None:
+            center = QPointF(
+                center.x() + self.dx - origin[0],
+                center.y() + self.dy - origin[1],
+            )
+        self.dx = round(center.x() - rendered.width / 2 - self.base_x)
+        self.dy = round(center.y() - rendered.height / 2 - self.base_y)
 
     def request_render(self):
         key = self._cache_key()
         rendered = self._pix_cache.get(key)
         if rendered is not None:
-            self._pending_center = None
             self._set_pixmap(QPixmap.fromImage(ImageQt.ImageQt(rendered)))
+            self._apply_pending_center(rendered)
             self._after_pixmap_change()
             return
         if self._dispatcher is not None:
@@ -790,8 +872,14 @@ class CharItem(QGraphicsPixmapItem):
             return
         self.update_pixmap()
 
-    def apply_rendered(self, sprite, key, rendered):
+    def apply_rendered(self, sprite, key, rendered, quality=None):
         if sprite is not self.sprite:
+            return
+        if (
+            quality is not None
+            and quality != self.rotation_quality
+            and self.rotation % 90
+        ):
             return
         if len(self._pix_cache) >= PIX_CACHE_MAX_ENTRIES:
             self._pix_cache.clear()
@@ -800,26 +888,38 @@ class CharItem(QGraphicsPixmapItem):
             return
         self._set_pixmap(QPixmap.fromImage(ImageQt.ImageQt(rendered)))
         scene = self.scene()
-        dialog = scene.parent_dialog if scene is not None else None
-        if dialog is None or (
-            dialog._drag_before is None and scene.transform_box._gesture is None
-        ):
-            center = self._pending_center
-            if center is not None:
-                self._pending_center = None
-                self.dx = round(center.x() - rendered.width / 2 - self.base_x)
-                self.dy = round(center.y() - rendered.height / 2 - self.base_y)
-            self._place()
-            scene.transform_box.refresh()
+        dialog = getattr(scene, "parent_dialog", None) if scene is not None else None
+        transform_box = (
+            getattr(scene, "transform_box", None) if scene is not None else None
+        )
+        in_gesture = dialog is not None and (
+            getattr(dialog, "_drag_before", None) is not None
+            or (
+                transform_box is not None
+                and getattr(transform_box, "_gesture", None) is not None
+            )
+        )
+        if in_gesture:
+            self._pending_center = None
+            self._pending_origin = None
+            if scene is not None:
+                scene.invalidate_bounds()
+            return
+        self._apply_pending_center(rendered)
+        self._place()
+        if transform_box is not None:
+            transform_box.refresh()
+        if dialog is not None:
+            dialog._update_scene_rect()
 
     def _after_pixmap_change(self):
         scene = self.scene()
         if scene is not None:
             scene.invalidate_bounds()
         self._place()
-        scene = self.scene()
-        if scene is not None and scene.parent_dialog is not None:
-            scene.transform_box.refresh()
+        transform_box = getattr(scene, "transform_box", None)
+        if transform_box is not None and getattr(scene, "parent_dialog", None) is not None:
+            transform_box.refresh()
 
     def _place(self):
         self.setPos(self.base_x + self.dx, self.base_y + self.dy)
@@ -828,9 +928,20 @@ class CharItem(QGraphicsPixmapItem):
             scene.invalidate_bounds()
 
     def set_base(self, x, y):
+        if (x, y) != (self.base_x, self.base_y):
+            self._pending_center = None
+            self._pending_origin = None
         self.base_x = x
         self.base_y = y
         self._place()
+
+    def shape(self):
+        shape = super().shape()
+        if shape.isEmpty():
+            path = QPainterPath()
+            path.addRect(QRectF(self.pixmap().rect()))
+            return path
+        return shape
 
     def setVisible(self, visible):
         super().setVisible(visible)
@@ -863,7 +974,11 @@ def _state_size(item, state):
     rotation = state[3]
     if rotation % 90 == 0:
         w, h = unrotated_render_size(item.sprite, scale, state[8], state[9])
-        return (h, w) if rotation % 180 else (w, h)
+        if rotation % 360 == 0:
+            return w, h
+        if rotation % 180:
+            w, h = h, w
+        return w + 1, h + 1
     cached = item._pix_cache.get(item._cache_key())
     if cached is not None and scale == item.scale_pct:
         return cached.size
@@ -1054,15 +1169,12 @@ class TransformBox:
         rect = self._rect_item.rect()
         center = rect.center()
         angle = self._angle()
-        local_pos = (
-            self._rotate_about(scene_pos, center, -angle) if angle else scene_pos
-        )
         hs = HANDLE_PX / self._zoom() / 2
         for name in self.NAMES:
-            center_local = self._anchor_point(rect, name)
+            anchor = self._anchor_scene(rect, name, center, angle)
             if (
-                abs(local_pos.x() - center_local.x()) <= hs
-                and abs(local_pos.y() - center_local.y()) <= hs
+                abs(scene_pos.x() - anchor.x()) <= hs
+                and abs(scene_pos.y() - anchor.y()) <= hs
             ):
                 if name in self.CORNERS:
                     return "scale", name
@@ -1071,10 +1183,10 @@ class TransformBox:
             return None
         rs = HANDLE_ROTATE_RING_PX / self._zoom() / 2
         for name in self.CORNERS:
-            center_local = self._anchor_point(rect, name)
+            anchor = self._anchor_scene(rect, name, center, angle)
             if (
-                abs(local_pos.x() - center_local.x()) <= rs
-                and abs(local_pos.y() - center_local.y()) <= rs
+                abs(scene_pos.x() - anchor.x()) <= rs
+                and abs(scene_pos.y() - anchor.y()) <= rs
             ):
                 return "rotate", name
         return None
@@ -1087,6 +1199,7 @@ class TransformBox:
             return
         first = self._items[0]
         self._gesture = {
+            "item": first,
             "kind": kind,
             "name": name,
             "start_pos": QPointF(scene_pos),
@@ -1104,6 +1217,9 @@ class TransformBox:
             "rotation": first.rotation,
             "before": dialog._snapshot_selected(),
         }
+        for item in self._items:
+            item._pending_center = None
+            item._pending_origin = None
 
     def update(self, scene_pos, modifiers):
         if self._gesture is None:
@@ -1162,18 +1278,19 @@ class TransformBox:
             return CHAR_SCALE_DEFAULT
         return value
 
-    def _limit_factor(self, factor, key):
+    def _limit_factor(self, factor, *keys):
         low = 0.0
         high = float("inf")
         for initial in self._gesture["items"].values():
-            value = initial[key]
-            low = max(low, CHAR_SCALE_MIN / value)
-            high = min(high, CHAR_SCALE_MAX / value)
+            for key in keys:
+                value = initial[key]
+                low = max(low, CHAR_SCALE_MIN / value)
+                high = min(high, CHAR_SCALE_MAX / value)
         return min(max(factor, low), high)
 
     def _update_rotation(self, scene_pos, modifiers):
-        item = self._items[0]
         gesture = self._gesture
+        item = gesture["item"]
         center = gesture["rect"].center()
         a0 = degrees(
             atan2(
@@ -1190,7 +1307,7 @@ class TransformBox:
         self._recenter()
 
     def _recenter(self):
-        item = self._items[0]
+        item = self._gesture["item"]
         center = self._gesture["rect"].center()
         item.dx = round(center.x() - item.pixmap().width() / 2 - item.base_x)
         item.dy = round(center.y() - item.pixmap().height() / 2 - item.base_y)
@@ -1224,7 +1341,8 @@ class TransformBox:
             dy = 0.0
             h = 1.0
 
-        if modifiers & Qt.KeyboardModifier.ShiftModifier:
+        uniform = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+        if uniform:
             u = gesture["start_pos"] - pivot_scene
             v = scene_pos - pivot_scene
             u_mag = (u.x() ** 2 + u.y() ** 2) ** 0.5
@@ -1242,13 +1360,28 @@ class TransformBox:
             factor_x = 1.0
         elif name in ("e", "w"):
             factor_y = 1.0
-        factor_x = self._limit_factor(factor_x, "stretch_x")
-        factor_y = self._limit_factor(factor_y, "stretch_y")
+        if uniform and name in self.CORNERS:
+            factor_x = factor_y = self._limit_factor(
+                factor, "stretch_x", "stretch_y"
+            )
+        else:
+            factor_x = self._limit_factor(factor_x, "stretch_x")
+            factor_y = self._limit_factor(factor_y, "stretch_y")
 
         single = len(gesture["items"]) == 1
+        pivot_x = pivot_scene.x()
+        pivot_y = pivot_scene.y()
         for item, initial in gesture["items"].items():
-            stretch_x = round(initial["stretch_x"] * factor_x)
-            stretch_y = round(initial["stretch_y"] * factor_y)
+            if angle:
+                swapped = False
+                stretch_factor_x = factor_x
+                stretch_factor_y = factor_y
+            else:
+                swapped = item.rotation % 360 in (90, 270)
+                stretch_factor_x = factor_y if swapped else factor_x
+                stretch_factor_y = factor_x if swapped else factor_y
+            stretch_x = round(initial["stretch_x"] * stretch_factor_x)
+            stretch_y = round(initial["stretch_y"] * stretch_factor_y)
             if single and not (modifiers & SNAP_DISABLED_MODIFIER):
                 stretch_x = self._snap_stretch(stretch_x)
                 stretch_y = self._snap_stretch(stretch_y)
@@ -1259,15 +1392,22 @@ class TransformBox:
                 stretch_y, CHAR_SCALE_MIN, CHAR_SCALE_MAX
             )
             item.update_pixmap()
-            effective_x = item.stretch_x / initial["stretch_x"]
-            effective_y = item.stretch_y / initial["stretch_y"]
             if angle:
+                effective_x = item.stretch_x / initial["stretch_x"]
+                effective_y = item.stretch_y / initial["stretch_y"]
                 top_local = rect.topLeft()
                 size_w, size_h = rect.width(), rect.height()
-                new_x = pivot_local.x() + (top_local.x() - pivot_local.x()) * effective_x
-                new_y = pivot_local.y() + (top_local.y() - pivot_local.y()) * effective_y
+                new_x = (
+                    pivot_local.x()
+                    + (top_local.x() - pivot_local.x()) * effective_x
+                )
+                new_y = (
+                    pivot_local.y()
+                    + (top_local.y() - pivot_local.y()) * effective_y
+                )
                 center_local = QPointF(
-                    new_x + size_w * effective_x / 2, new_y + size_h * effective_y / 2
+                    new_x + size_w * effective_x / 2,
+                    new_y + size_h * effective_y / 2,
                 )
                 scene_center = self._rotate_about(
                     pivot_scene + (center_local - pivot_local), pivot_scene, angle
@@ -1278,16 +1418,42 @@ class TransformBox:
                 item.dy = round(
                     scene_center.y() - item.pixmap().height() / 2 - item.base_y
                 )
+            elif swapped or item.rotation % 90 == 0:
+                item_rect = initial["rect"]
+                if swapped:
+                    effective_x = item.stretch_y / initial["stretch_y"]
+                    effective_y = item.stretch_x / initial["stretch_x"]
+                else:
+                    effective_x = item.stretch_x / initial["stretch_x"]
+                    effective_y = item.stretch_y / initial["stretch_y"]
+                item_width = item.pixmap().width()
+                item_height = item.pixmap().height()
+                if handle_x == 0.0:
+                    right = pivot_x + (
+                        item_rect.right() - pivot_x
+                    ) * effective_x
+                    new_left = right - item_width
+                else:
+                    new_left = pivot_x + (
+                        item_rect.left() - pivot_x
+                    ) * effective_x
+                if handle_y == 0.0:
+                    bottom = pivot_y + (
+                        item_rect.bottom() - pivot_y
+                    ) * effective_y
+                    new_top = bottom - item_height
+                else:
+                    new_top = pivot_y + (
+                        item_rect.top() - pivot_y
+                    ) * effective_y
+                item.dx = round(new_left - item.base_x)
+                item.dy = round(new_top - item.base_y)
             else:
-                initial_rect = initial["rect"]
-                new_x = (
-                    pivot_scene.x()
-                    + (initial_rect.left() - pivot_scene.x()) * effective_x
-                )
-                new_y = (
-                    pivot_scene.y()
-                    + (initial_rect.top() - pivot_scene.y()) * effective_y
-                )
+                effective_x = item.stretch_x / initial["stretch_x"]
+                effective_y = item.stretch_y / initial["stretch_y"]
+                item_rect = initial["rect"]
+                new_x = pivot_x + (item_rect.left() - pivot_x) * effective_x
+                new_y = pivot_y + (item_rect.top() - pivot_y) * effective_y
                 item.dx = round(new_x - item.base_x)
                 item.dy = round(new_y - item.base_y)
             item._place()
@@ -1319,6 +1485,7 @@ class EditorScene(QGraphicsScene):
         self._selection_order = []
         self._checker_key = None
         self._checker_cache = None
+        self._grid_bounds = QRectF()
         self._bounds_cache = None
         self._band_start = None
         self._ant_offset = 0.0
@@ -1364,10 +1531,11 @@ class EditorScene(QGraphicsScene):
         if dialog is None:
             return
         rect = self._band.rect()
+        hit_rect = self._marquee_hit_rect(rect)
         hits = {
             id(item)
             for item in dialog.items
-            if item.isVisible() and item.sceneBoundingRect().intersects(rect)
+            if item.isVisible() and item.sceneBoundingRect().intersects(hit_rect)
         }
         selected_ids = {id(item) for item in dialog.items if item.isSelected()}
         if modifiers & Qt.KeyboardModifier.ShiftModifier:
@@ -1420,6 +1588,16 @@ class EditorScene(QGraphicsScene):
         self._band.setRect(QRectF(self._band_start, scene_pos).normalized())
         self._update_preview(modifiers)
 
+    @staticmethod
+    def _marquee_hit_rect(rect):
+        if rect.width() < 1.0:
+            grow = (1.0 - rect.width()) / 2
+            rect.adjust(-grow, 0, grow, 0)
+        if rect.height() < 1.0:
+            grow = (1.0 - rect.height()) / 2
+            rect.adjust(0, -grow, 0, grow)
+        return rect
+
     def _finish_marquee(self, event):
         self._band_start = None
         rect = self._band.rect()
@@ -1440,12 +1618,13 @@ class EditorScene(QGraphicsScene):
             if not modifiers:
                 for item in dialog.items:
                     item.setSelected(False)
-                    dialog._sync_panel()
+                dialog._sync_panel()
             return
+        hit_rect = self._marquee_hit_rect(QRectF(rect))
         hits = [
             item
             for item in dialog.items
-            if item.isVisible() and item.sceneBoundingRect().intersects(rect)
+            if item.isVisible() and item.sceneBoundingRect().intersects(hit_rect)
         ]
         if modifiers & Qt.KeyboardModifier.ShiftModifier:
             for item in hits:
@@ -1466,6 +1645,7 @@ class EditorScene(QGraphicsScene):
         self._band.hide()
         self._hide_preview()
         self._ant_timer.stop()
+        self.transform_box.refresh()
         return True
 
     def note_selection_change(self, item, selected):
@@ -1658,16 +1838,39 @@ class EditorScene(QGraphicsScene):
     def invalidate_bounds(self):
         self._bounds_cache = None
 
+    def init_transparency_grid(self, width, height):
+        grid_w = ceil(width * TRANSPARENCY_GRID_SCALE)
+        grid_h = ceil(height * TRANSPARENCY_GRID_SCALE)
+        self._grid_bounds = QRectF(
+            (width - grid_w) // 2,
+            (height - grid_h) // 2,
+            grid_w,
+            grid_h,
+        )
+        self._bounds_cache = None
+
+    def extend_transparency_grid(self, step):
+        old = QRectF(self._grid_bounds)
+        self._grid_bounds = old.adjusted(-step, -step, step, step)
+        self._bounds_cache = None
+        self.invalidate(
+            old.united(self._grid_bounds),
+            QGraphicsScene.SceneLayer.BackgroundLayer,
+        )
+        return QRectF(self._grid_bounds)
+
     def _background_bounds(self):
+        return QRectF(self._grid_bounds)
+
+    def _content_bounds(self):
         if self._bounds_cache is not None:
             return QRectF(self._bounds_cache)
+        bounds = QRectF(self._grid_bounds)
         dialog = self.parent_dialog
-        if dialog is None:
-            return QRectF()
-        bounds = QRectF(0, 0, *dialog.canvas_size)
-        for item in dialog.items:
-            if item.isVisible():
-                bounds = bounds.united(self._item_scene_rect(item))
+        if dialog is not None:
+            for item in dialog.items:
+                if item.isVisible():
+                    bounds = bounds.united(self._item_scene_rect(item))
         self._bounds_cache = QRectF(bounds)
         return bounds
 
@@ -1677,7 +1880,7 @@ class EditorScene(QGraphicsScene):
         text = palette.color(QPalette.ColorRole.Text)
         alt = _blend(base, text, CHECKER_TINT)
         px = max(1, round(CHECKER_PX * zoom))
-        key = (px, base.rgba(), alt.rgba())
+        key = (px, zoom, base.rgba(), alt.rgba())
         if self._checker_key != key:
             tile = QPixmap(px * 2, px * 2)
             tile.fill(alt)
@@ -1714,23 +1917,29 @@ class EditorScene(QGraphicsScene):
         painter.drawRect(bounds)
 
     def mouseDoubleClickEvent(self, event):
-        item = self.itemAt(event.scenePos(), self.views()[0].transform())
-        if isinstance(item, CharItem) and item.isVisible():
+        item = self._marquee_target(event.scenePos())
+        if item is not None:
             self.parent_dialog._edit_character(item)
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
 
     def contextMenuEvent(self, event):
-        item = self.itemAt(event.scenePos(), self.views()[0].transform())
-        if not isinstance(item, CharItem) or not item.isVisible():
+        item = self._marquee_target(event.scenePos())
+        if item is None:
             return
-        item.setSelected(True)
+        if not item.isSelected():
+            self.clearSelection()
+            item.setSelected(True)
         dialog = self.parent_dialog
         menu = QMenu()
         menu.addAction("Duplicate", dialog._duplicate_selection)
-        menu.addAction("Reset Scale", lambda: dialog._reset_item(item, "scale_pct"))
-        menu.addAction("Reset Rotation", lambda: dialog._reset_item(item, "rotation"))
+        menu.addAction(
+            "Reset Scale", lambda: dialog._reset_selection_property("scale_pct")
+        )
+        menu.addAction(
+            "Reset Rotation", lambda: dialog._reset_selection_property("rotation")
+        )
         menu.addAction(
             "Rotate 90° Counter-Clockwise", lambda: dialog._rotate_selection_90(-1)
         )
@@ -1739,7 +1948,7 @@ class EditorScene(QGraphicsScene):
         )
         menu.addAction("Bring to Front", lambda: dialog._reorder_selection(True))
         menu.addAction("Send to Back", lambda: dialog._reorder_selection(False))
-        menu.addAction("Delete Character", lambda: dialog._delete_items([item]))
+        menu.addAction("Delete", dialog._delete_selected)
         menu.exec(event.screenPos())
 
 
@@ -1753,6 +1962,7 @@ class EditorView(QGraphicsView):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self._pan_start = None
         self._pan_button = None
+        self._pan_remainder = QPointF()
         self._space_pan = False
 
     def zoom_to(self, scale):
@@ -1760,7 +1970,7 @@ class EditorView(QGraphicsView):
         scale = max(ZOOM_SCALES[0], min(ZOOM_SCALES[-1], scale))
         if abs(scale - current) < 1e-9:
             return
-        self.setTransform(self.transform().scale(scale / current, scale / current))
+        self.setTransform(QTransform.fromScale(scale, scale))
         self.zoom_changed.emit(self.transform().m11())
 
     def zoom_in(self):
@@ -1812,6 +2022,16 @@ class EditorView(QGraphicsView):
             return
         super().keyReleaseEvent(event)
 
+    def focusOutEvent(self, event):
+        if self._space_pan:
+            self._space_pan = False
+            self.setCursor(
+                Qt.CursorShape.ClosedHandCursor
+                if self._pan_start is not None
+                else Qt.CursorShape.ArrowCursor
+            )
+        super().focusOutEvent(event)
+
     def mousePressEvent(self, event):
         if self._pan_start is None and (
             event.button() == Qt.MiddleButton
@@ -1819,6 +2039,7 @@ class EditorView(QGraphicsView):
         ):
             self._pan_start = event.position()
             self._pan_button = event.button()
+            self._pan_remainder = QPointF()
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
         else:
@@ -1826,13 +2047,16 @@ class EditorView(QGraphicsView):
 
     def mouseMoveEvent(self, event):
         if self._pan_start is not None:
-            delta = event.position() - self._pan_start
+            delta = event.position() - self._pan_start + self._pan_remainder
             self._pan_start = event.position()
+            step_x = round(delta.x())
+            step_y = round(delta.y())
+            self._pan_remainder = delta - QPointF(step_x, step_y)
             self.horizontalScrollBar().setValue(
-                self.horizontalScrollBar().value() - int(delta.x())
+                self.horizontalScrollBar().value() - step_x
             )
             self.verticalScrollBar().setValue(
-                self.verticalScrollBar().value() - int(delta.y())
+                self.verticalScrollBar().value() - step_y
             )
             event.accept()
         else:
@@ -1842,6 +2066,7 @@ class EditorView(QGraphicsView):
         if self._pan_start is not None and event.button() == self._pan_button:
             self._pan_start = None
             self._pan_button = None
+            self._pan_remainder = QPointF()
             self.setCursor(
                 Qt.OpenHandCursor if self._space_pan else Qt.ArrowCursor
             )
@@ -1864,6 +2089,7 @@ class ZoomEntry(QLineEdit):
         self.editingFinished.connect(self._commit)
         self.textChanged.connect(self._sync_width)
         self._last = 1.0
+        self._shown = ""
         self.set_zoom(1.0)
 
     def focusInEvent(self, event):
@@ -1882,6 +2108,7 @@ class ZoomEntry(QLineEdit):
 
     def restore_zoom(self):
         self.setText(str(round(self._last * 100)))
+        self._shown = self.text()
         self.setModified(False)
         self._sync_width()
 
@@ -1890,11 +2117,15 @@ class ZoomEntry(QLineEdit):
         if self.hasFocus() and self.isModified():
             return
         self.setText(str(round(scale * 100)))
+        self._shown = self.text()
         self.setModified(False)
         self._sync_width()
 
     def _commit(self):
         text = self.text().strip()
+        if text == self._shown:
+            self.setModified(False)
+            return
         try:
             percent = int(text)
         except ValueError:
@@ -1904,6 +2135,7 @@ class ZoomEntry(QLineEdit):
         nearest = min(ZOOM_SCALES, key=lambda entry: abs(entry - scale))
         self.zoom_committed.emit(nearest)
         self.setText(str(round(nearest * 100)))
+        self._shown = self.text()
         self.setModified(False)
         self._sync_width()
 
@@ -1961,6 +2193,8 @@ class AdvancedEditorDialog(QDialog):
         self._color_paths = {params["color"]: self.font_paths}
         self._dirty = False
         self._exported_signature = None
+        self._exported_doc = None
+        self._export_summary = ""
         self._fitted = False
         self._sprite_provider = self._sprite_for
         self._render_dispatcher = RenderDispatcher(self)
@@ -1974,6 +2208,7 @@ class AdvancedEditorDialog(QDialog):
             button.setAutoDefault(False)
         self._sync_panel()
         self._initial_signature = self._capture_all()
+        self._initial_doc = self._doc_signature()
 
         self.setWindowFlag(Qt.WindowType.Window, True)
         self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)
@@ -2001,6 +2236,7 @@ class AdvancedEditorDialog(QDialog):
             align=self.align,
         )
         self.canvas_size = (canvas_w, canvas_h)
+        self.scene.init_transparency_grid(canvas_w, canvas_h)
 
         self.canvas_rect = QGraphicsRectItem(0, 0, canvas_w, canvas_h)
         self.canvas_rect.setPen(Qt.NoPen)
@@ -2025,7 +2261,7 @@ class AdvancedEditorDialog(QDialog):
         self._update_scene_rect()
 
     def _update_scene_rect(self):
-        bounds = self.scene._background_bounds()
+        bounds = self.scene._content_bounds()
         rect = QRectF(
             bounds.left() - SCENE_PADDING,
             bounds.top() - SCENE_PADDING,
@@ -2078,7 +2314,7 @@ class AdvancedEditorDialog(QDialog):
             self.font_color_combo.setCurrentText(self.params["color"])
         self.font_color_combo.blockSignals(False)
         self.font_color_combo.setToolTip(
-            "Switch every character to another color palette of this font."
+            "Change every character to another color palette."
         )
         self.font_color_combo.currentTextChanged.connect(
             self._on_font_color_changed
@@ -2119,7 +2355,6 @@ class AdvancedEditorDialog(QDialog):
             self.setTabOrder(first, second)
 
         self._fit_panel(splitter, panel_scroll, panel)
-        self._apply_chrome_style()
 
     def _fit_panel(self, splitter, scroll, content):
         chrome = scroll.frameWidth() * 2 + self.style().pixelMetric(
@@ -2131,6 +2366,7 @@ class AdvancedEditorDialog(QDialog):
 
     def _toolbar_button(self, layout, text, tip, slot, accessible=None):
         button = QToolButton()
+        button.setAutoRaise(True)
         button.setText(text)
         button.setToolTip(tip)
         button.clicked.connect(slot)
@@ -2141,14 +2377,12 @@ class AdvancedEditorDialog(QDialog):
 
     def _toolbar_separator(self, layout):
         line = QFrame()
-        line.setObjectName("ToolbarSeparator")
-        line.setFixedWidth(1)
-        line.setStyleSheet("background: rgba(128, 128, 128, 90); border: none;")
+        line.setFrameShape(QFrame.Shape.VLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
         layout.addWidget(line)
 
     def _build_toolbar(self):
         bar = QWidget()
-        bar.setObjectName("EditorToolbar")
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(6, 4, 6, 4)
         layout.setSpacing(4)
@@ -2156,13 +2390,13 @@ class AdvancedEditorDialog(QDialog):
             layout, "Undo", "Undo the last edit (Ctrl+Z).", self._undo
         )
         self.redo_btn = self._toolbar_button(
-            layout, "Redo", "Re-apply the last undone edit (Ctrl+Y).", self._redo
+            layout, "Redo", "Re-apply the last undone edit (Ctrl+Y or Ctrl+Shift+Z).", self._redo
         )
         self._toolbar_separator(layout)
         self.zoom_out_btn = self._toolbar_button(
             layout,
             "−",
-            "Zoom out (also: mouse wheel down, Ctrl+-).",
+            "Zoom out (mouse wheel down or Ctrl+-).",
             self.view.zoom_out,
             "Zoom out",
         )
@@ -2170,7 +2404,7 @@ class AdvancedEditorDialog(QDialog):
         self.zoom_in_btn = self._toolbar_button(
             layout,
             "+",
-            "Zoom in (also: mouse wheel up, Ctrl+=).",
+            "Zoom in (mouse wheel up or Ctrl+=).",
             self.view.zoom_in,
             "Zoom in",
         )
@@ -2181,11 +2415,19 @@ class AdvancedEditorDialog(QDialog):
         self.actual_size_btn = self._toolbar_button(
             layout, "1:1", "Reset the zoom to 100% (Ctrl+1).", self._zoom_actual
         )
+        self._toolbar_separator(layout)
+        self.extend_grid_btn = self._toolbar_button(
+            layout,
+            "Extend Grid",
+            f"Show {TRANSPARENCY_GRID_EXTEND_STEP} px more transparency grid on "
+            "every side. The image and characters stay where they are.",
+            self._extend_grid,
+        )
         layout.addStretch()
         self.help_btn = self._toolbar_button(
             layout,
             "?",
-            "How the editor works: mouse actions, keys, snapping.",
+            "How the editor works: mouse, keys and snapping.",
             self._show_help,
             "Editor help",
         )
@@ -2193,8 +2435,8 @@ class AdvancedEditorDialog(QDialog):
         self.export_btn = self._toolbar_button(
             layout,
             "Save Image",
-            "Render the edited composition and save it with the main "
-            "window's compression and scale settings (Ctrl+S).",
+            "Save the edited image using the main window's compression and "
+            "scale settings (Ctrl+S).",
             self.export_image,
         )
         self.undo_btn.setEnabled(False)
@@ -2203,7 +2445,6 @@ class AdvancedEditorDialog(QDialog):
 
     def _build_status_bar(self):
         bar = QWidget()
-        bar.setObjectName("EditorStatusBar")
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(8, 3, 8, 3)
         layout.setSpacing(10)
@@ -2232,98 +2473,54 @@ class AdvancedEditorDialog(QDialog):
         self._update_status_counts()
         return bar
 
-    def _apply_chrome_style(self):
-        palette = QApplication.palette()
-        base = palette.color(QPalette.ColorRole.Window)
-        field = palette.color(QPalette.ColorRole.Base)
-        text = palette.color(QPalette.ColorRole.Text)
-        shadow = palette.color(QPalette.ColorRole.Shadow)
-        hover = _blend(base, text, 0.12).name()
-        pressed = _blend(base, text, 0.22).name()
-        border = _blend(base, shadow, 0.4).name()
-        self.setStyleSheet(
-            f"""
-            QWidget#EditorToolbar {{
-                background: {base.name()};
-                border-bottom: 1px solid {border};
-            }}
-            QWidget#EditorStatusBar {{
-                background: {base.name()};
-                border-top: 1px solid {border};
-            }}
-            QWidget#EditorToolbar QToolButton {{
-                border: none;
-                border-radius: 4px;
-                padding: 4px 10px;
-                background: transparent;
-            }}
-            QWidget#EditorToolbar QToolButton:hover {{
-                background: {hover};
-            }}
-            QWidget#EditorToolbar QToolButton:pressed {{
-                background: {pressed};
-            }}
-            QWidget#EditorToolbar QToolButton:disabled {{
-                color: {shadow.name()};
-            }}
-            QLineEdit#ZoomEntry {{
-                background: {field.name()};
-                color: {text.name()};
-                border: 1px solid {border};
-                border-radius: 4px;
-                padding: 1px 6px;
-            }}
-            QLabel#ZoomSuffix {{
-                color: {text.name()};
-            }}
-            """
-        )
-
     HELP_TEXT = """\
 <h3>Mouse</h3>
 <ul>
 <li><b>Move:</b> drag a character. Guides snap to other characters'
-edges, centres and baselines; hold Alt or Ctrl to suspend snapping.</li>
-<li><b>Resize &amp; stretch:</b> drag the selection box corner squares to
-resize and the edge squares to stretch one axis. The opposite corner
-stays put, Shift keeps the aspect ratio, and the ring just outside a
-corner rotates (Shift snaps to 45&deg; steps). With several characters
-selected the box scales or stretches the whole group.</li>
+edges, centers and baselines; hold Alt or Ctrl to turn snapping off.</li>
+<li><b>Resize and stretch:</b> drag the corner squares to resize and the
+edge squares to stretch one axis. The opposite corner stays put, Shift
+keeps the aspect ratio, and the ring just outside a corner rotates
+(Shift snaps to 45&deg; steps). With several characters selected, the
+box scales or stretches the whole group.</li>
 <li><b>Marquee:</b> drag on empty space to select by area. Shift adds,
-Alt subtracts, a plain click on empty space clears, Escape cancels.
+Alt subtracts, a plain click clears the selection, Escape cancels.
 Ctrl+click adds single characters.</li>
-<li><b>View:</b> the wheel zooms, Shift + wheel scrolls sideways,
+<li><b>View:</b> the wheel zooms, Shift + wheel scrolls sideways, and
 middle-button drag or Space pans. Double-click a character to replace
-it; right-click for duplicate, resets, 90&deg; rotations, draw order
-and delete.</li>
+it. Right-click to duplicate, reset, rotate by 90&deg;, change draw order
+or delete.</li>
 </ul>
 <h3>Keys</h3>
 <ul>
-<li>Arrow keys nudge the selection, Shift + Arrow nudges by 10.</li>
-<li><b>Ctrl+A</b> select all, <b>Escape</b> clear the selection (and
-close the editor when nothing is selected), <b>Delete</b> remove,
-<b>Ctrl+D</b> duplicate.</li>
-<li><b>Ctrl+Z</b> / <b>Ctrl+Y</b> undo and redo, <b>Ctrl+S</b> save
+<li>Arrow keys nudge the selection; Shift + Arrow nudges by 10.</li>
+<li><b>Ctrl+A</b> selects all, <b>Escape</b> clears the selection (and
+closes the editor when nothing is selected), <b>Delete</b> removes,
+<b>Ctrl+D</b> duplicates.</li>
+<li><b>Ctrl+Z</b> / <b>Ctrl+Y</b> undo and redo, <b>Ctrl+S</b> saves
 the image.</li>
-<li><b>Ctrl+=</b> / <b>Ctrl+-</b> zoom, <b>Ctrl+0</b> fit the view,
-<b>Ctrl+1</b> reset to 100%. You can also type a number into the zoom
-box and press Enter.</li>
+<li><b>Ctrl+=</b> / <b>Ctrl+-</b> zoom, <b>Ctrl+0</b> fits the view,
+<b>Ctrl+1</b> resets to 100%. You can also type a percentage into the
+zoom box and press Enter.</li>
 </ul>
 <h3>Panel</h3>
 <ul>
 <li><b>Color</b> recolors the selection, <b>Font color</b> recolors
-every character, <b>Reset</b> brings back their original colors.</li>
-<li>Quick buttons: <b>Middle</b> centers the selection on the canvas,
-<b>Reset</b> restores how it looked when the editor opened,
-<b>Flip</b> mirrors it, <b>Duplicate</b> copies it.</li>
-<li><b>Opacity</b> blends the selection over what is behind it,
-<b>Hue</b> rotates its colors while keeping white and black
-readable, and <b>Brightness</b>, <b>Saturation</b> and
-<b>Contrast</b> tune the colors from 0 to 300%.</li>
-<li><b>Spacing &amp; Alignment</b> re-lays out the whole text,
-<b>Canvas size</b> sets an exact image size and <b>Crop to
-Content</b> shrinks it around the visible characters. Everything is
-undoable.</li>
+every character, and <b>Reset</b> brings back the original colors.</li>
+<li>Quick buttons: <b>Middle</b> centers the selection, <b>Reset</b>
+restores it to how it looked when the editor opened, <b>Flip</b> mirrors
+it, and <b>Duplicate</b> copies it.</li>
+<li><b>Opacity</b> blends the selection over what's behind it. <b>Hue</b>
+rotates colors while keeping white and black readable.
+<b>Brightness</b>, <b>Saturation</b> and <b>Contrast</b> run from 0 to
+300%.</li>
+<li><b>Spacing &amp; Alignment</b> lays out the whole text again.
+<b>Canvas size</b> sets an exact image size, and <b>Crop to Content</b>
+trims the canvas around the visible characters. Everything can be
+undone.</li>
+<li>The transparency grid starts 1.5x the image size and stays fixed
+while characters move. <b>Extend Grid</b> adds 100 pixels on every side
+without moving or resizing the image.</li>
 </ul>
 """
 
@@ -2338,9 +2535,14 @@ undoable.</li>
     def _fit_view(self):
         self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
         self.zoom_entry.set_zoom(self.view.transform().m11())
+        self.scene.transform_box.refresh()
 
     def _zoom_actual(self):
         self.view.zoom_to(1.0)
+
+    def _extend_grid(self):
+        self.scene.extend_transparency_grid(TRANSPARENCY_GRID_EXTEND_STEP)
+        self._update_scene_rect()
 
     def _update_status_counts(self):
         visible = sum(1 for it in self.items if it.isVisible())
@@ -2354,7 +2556,9 @@ undoable.</li>
             f"Canvas: {round(canvas_w)} x {round(canvas_h)}"
         )
         self.zoom_entry.set_zoom(self.view.transform().m11())
-        self.status_dirty_label.setText("Unsaved edits" if self._dirty else "")
+        self.status_dirty_label.setText(
+            "Unsaved edits" if self._dirty else self._export_summary
+        )
         self._sync_state_button(
             self.undo_btn, self.undo_stack.can_undo(), QPalette.ColorRole.Link
         )
@@ -2364,13 +2568,19 @@ undoable.</li>
 
     def _sync_state_button(self, button, enabled, role):
         button.setEnabled(enabled)
-        if not enabled:
-            button.setStyleSheet("")
-            return
-        color = QApplication.palette().color(QPalette.ColorGroup.Active, role)
-        button.setStyleSheet(
-            f"QToolButton {{ color: {color.name()}; font-weight: bold; }}"
-        )
+        font = button.font()
+        font.setBold(enabled)
+        button.setFont(font)
+        palette = QApplication.palette()
+        if enabled:
+            color = palette.color(QPalette.ColorGroup.Active, role)
+            palette.setColor(
+                QPalette.ColorGroup.Active, QPalette.ColorRole.ButtonText, color
+            )
+            palette.setColor(
+                QPalette.ColorGroup.Inactive, QPalette.ColorRole.ButtonText, color
+            )
+        button.setPalette(palette)
 
     def _make_collapsible(self, group, expanded=True):
         group.setCheckable(True)
@@ -2391,7 +2601,7 @@ undoable.</li>
         self.character_group = group
         form = QFormLayout(group)
 
-        self.selection_label = QLabel("Nothing selected")
+        self.selection_label = QLabel("No character selected")
         self.selection_label.setWordWrap(True)
         form.addRow(self.selection_label)
 
@@ -2403,8 +2613,7 @@ undoable.</li>
             self.item_color_combo.setCurrentText(self.params["color"])
         self.item_color_combo.blockSignals(False)
         self.item_color_combo.setToolTip(
-            "Switch the selected characters to another color palette "
-            "of this font."
+            "Change the selected characters to another color palette."
         )
         self.item_color_combo.currentTextChanged.connect(
             self._on_item_color_changed
@@ -2414,7 +2623,7 @@ undoable.</li>
         self.offset_x_spin = QSpinBox()
         self.offset_x_spin.setRange(-5000, 5000)
         self.offset_x_spin.setToolTip(
-            "Horizontal position of the selected character(s)."
+            "Horizontal offset of the selected characters."
         )
         self.offset_x_spin.valueChanged.connect(
             lambda value: self._apply_offset(dx=value)
@@ -2423,7 +2632,7 @@ undoable.</li>
 
         self.offset_y_spin = QSpinBox()
         self.offset_y_spin.setRange(-5000, 5000)
-        self.offset_y_spin.setToolTip("Vertical position of the selected character(s).")
+        self.offset_y_spin.setToolTip("Vertical offset of the selected characters.")
         self.offset_y_spin.valueChanged.connect(
             lambda value: self._apply_offset(dy=value)
         )
@@ -2433,10 +2642,9 @@ undoable.</li>
         self.scale_slider.setRange(CHAR_SCALE_MIN, CHAR_SCALE_MAX)
         self.scale_slider.setValue(CHAR_SCALE_DEFAULT)
         self.scale_slider.setToolTip(
-            "Size as a percentage of the original sprite. With several "
-            "characters selected they scale together around the "
-            "selection, keeping their spacing. Snaps to 100% or to "
-            "match another character's size while dragging."
+            "Size as a percentage of the original sprite. Multiple selected "
+            "characters scale together and keep their spacing. Snaps to 100% "
+            "or another character's size while dragging."
         )
         self.scale_spin = QSpinBox()
         self.scale_spin.setRange(CHAR_SCALE_MIN, CHAR_SCALE_MAX)
@@ -2457,9 +2665,8 @@ undoable.</li>
         self.stretch_x_spin.setValue(CHAR_SCALE_DEFAULT)
         self.stretch_x_spin.setSuffix("%")
         self.stretch_x_spin.setToolTip(
-            "Horizontal stretch of the selected character(s), on top of "
-            "the uniform scale. 100% keeps the sprite's own width. "
-            "Stretches use nearest-neighbor sampling so pixels stay sharp."
+            "Horizontal stretch on top of the scale. 100% keeps the sprite's "
+            "original width. Nearest-neighbor sampling keeps pixels sharp."
         )
         self.stretch_x_spin.valueChanged.connect(
             lambda value: self._apply_char_property("stretch_x", value)
@@ -2469,9 +2676,8 @@ undoable.</li>
         self.stretch_y_spin.setValue(CHAR_SCALE_DEFAULT)
         self.stretch_y_spin.setSuffix("%")
         self.stretch_y_spin.setToolTip(
-            "Vertical stretch of the selected character(s), on top of "
-            "the uniform scale. 100% keeps the sprite's own height. "
-            "Stretches use nearest-neighbor sampling so pixels stay sharp."
+            "Vertical stretch on top of the scale. 100% keeps the sprite's "
+            "original height. Nearest-neighbor sampling keeps pixels sharp."
         )
         self.stretch_y_spin.valueChanged.connect(
             lambda value: self._apply_char_property("stretch_y", value)
@@ -2490,8 +2696,8 @@ undoable.</li>
         self.rotation_slider.setTickPosition(QSlider.TicksBelow)
         self.rotation_slider.setTickInterval(45)
         self.rotation_slider.setToolTip(
-            "Clockwise rotation of the selected character(s). Hold Shift "
-            "while dragging to snap to 45° increments."
+            "Clockwise rotation of the selected characters. Hold Shift while "
+            "dragging to snap to 45° steps."
         )
         self.rotation_spin = QSpinBox()
         self.rotation_spin.setRange(ROTATION_MIN, ROTATION_MAX)
@@ -2510,16 +2716,13 @@ undoable.</li>
         self.rotation_quality.addItems(
             [
                 QUALITY_ROTSPRITE,
-                QUALITY_CLEANEDGE_ROTATION,
                 QUALITY_NEAREST_ROTATION,
             ]
         )
         self.rotation_quality.setToolTip(
-            "RotSprite keeps sharp pixel edges when rotating; CleanEdge is a "
-            "shader-based edge cleanup that is not Aseprite; Nearest is the "
-            "classic jagged method. Rotations in multiples of 90 degrees are "
-            "always pixel-exact. RotSprite and CleanEdge are slower on large "
-            "images."
+            "RotSprite keeps pixel edges sharp when rotating. Nearest gives "
+            "the classic jagged look. Multiples of 90° are always pixel-exact. "
+            "RotSprite takes longer on large images."
         )
         self.rotation_quality.currentTextChanged.connect(
             self._on_rotation_quality_changed
@@ -2530,8 +2733,8 @@ undoable.</li>
         self.opacity_slider.setRange(OPACITY_MIN, OPACITY_MAX)
         self.opacity_slider.setValue(OPACITY_DEFAULT)
         self.opacity_slider.setToolTip(
-            "Opacity of the selected character(s): 100% is fully solid, "
-            "lower values blend the character over what is behind it."
+            "Opacity of the selected characters. 100% is solid; lower values "
+            "blend them over what's behind."
         )
         self.opacity_spin = QSpinBox()
         self.opacity_spin.setRange(OPACITY_MIN, OPACITY_MAX)
@@ -2553,9 +2756,8 @@ undoable.</li>
         self.hue_slider.setTickPosition(QSlider.TicksBelow)
         self.hue_slider.setTickInterval(45)
         self.hue_slider.setToolTip(
-            "Rotate the colors of the selected character(s) around the "
-            "color wheel. White and black pixels keep their shade; only "
-            "colored pixels change, so the sprite stays readable."
+            "Rotate the selected colors around the color wheel. White and "
+            "black pixels keep their shade, so the sprite stays readable."
         )
         self.hue_spin = QSpinBox()
         self.hue_spin.setRange(HUE_MIN, HUE_MAX)
@@ -2574,20 +2776,17 @@ undoable.</li>
             (
                 "Brightness",
                 "brightness",
-                ("Multiply the color brightness of the selected "
-                 "character(s) (0 to 300%)."),
+                "Brightness of the selected characters (0 to 300%).",
             ),
             (
                 "Saturation",
                 "saturation",
-                ("Adjust the color intensity of the selected "
-                 "character(s) (0 to 300%)."),
+                "Color intensity of the selected characters (0 to 300%).",
             ),
             (
                 "Contrast",
                 "contrast",
-                ("Adjust the contrast of the selected character(s) "
-                 "(0 to 300%)."),
+                "Contrast of the selected characters (0 to 300%).",
             ),
         ):
             slider = QSlider(Qt.Horizontal)
@@ -2631,24 +2830,25 @@ undoable.</li>
             (
                 (
                     "Middle",
-                    "Move the selected characters to the middle of the image.",
+                    "Center the selected characters on the canvas.",
                     self._center_selection_on_canvas,
                 ),
                 (
                     "Reset",
-                    ("Restore the selected characters to how they were "
-                     "when the editor opened: position, size, rotation, "
-                     "flips, opacity and hue."),
+                    (
+                        "Restore the selected characters to how they looked when "
+                        "the editor opened."
+                    ),
                     self._reset_to_original,
                 ),
                 (
                     "Flip ↔",
-                    "Mirror the selected characters horizontally (exact pixels).",
+                    "Mirror the selected characters horizontally (pixel-exact).",
                     lambda: self._flip_selection("h"),
                 ),
                 (
                     "Flip ↕",
-                    "Mirror the selected characters vertically (exact pixels).",
+                    "Mirror the selected characters vertically (pixel-exact).",
                     lambda: self._flip_selection("v"),
                 ),
                 (
@@ -2669,7 +2869,7 @@ undoable.</li>
 
     def _build_global_group(self):
         group = self._make_collapsible(
-            QGroupBox("Spacing & Alignment"), expanded=False
+            QGroupBox("Spacing && Alignment"), expanded=False
         )
         self.global_group = group
         form = QFormLayout(group)
@@ -2678,7 +2878,7 @@ undoable.</li>
         self.letter_spacing_spin.setRange(0, LETTER_SPACING_MAX)
         self.letter_spacing_spin.setValue(self.letter_spacing)
         self.letter_spacing_spin.setToolTip(
-            "Extra gap between characters within each line (pixels)."
+            "Extra space between characters on each line (pixels)."
         )
         self.letter_spacing_spin.valueChanged.connect(self._on_layout_changed)
         form.addRow("Letter spacing:", self.letter_spacing_spin)
@@ -2686,31 +2886,33 @@ undoable.</li>
         self.line_spacing_spin = QSpinBox()
         self.line_spacing_spin.setRange(0, LINE_SPACING_MAX)
         self.line_spacing_spin.setValue(self.line_spacing)
-        self.line_spacing_spin.setToolTip("Gap between lines (pixels).")
+        self.line_spacing_spin.setToolTip("Space between lines (pixels).")
         self.line_spacing_spin.valueChanged.connect(self._on_layout_changed)
         form.addRow("Line spacing:", self.line_spacing_spin)
 
         self.baseline_combo = QComboBox()
         self.baseline_combo.addItems(BASELINES)
         self.baseline_combo.setToolTip(
-            "How characters sit vertically inside each line."
+            "Vertical position of characters within each line."
         )
         self.baseline_combo.currentTextChanged.connect(self._on_layout_changed)
         form.addRow("Vertical align:", self.baseline_combo)
 
         self.align_combo = QComboBox()
         self.align_combo.addItems(ALIGNMENTS)
-        self.align_combo.setToolTip("Where each line sits horizontally on the canvas.")
+        self.align_combo.setToolTip(
+            "Horizontal position of each line on the canvas."
+        )
         self.align_combo.currentTextChanged.connect(self._on_layout_changed)
         form.addRow("Line align:", self.align_combo)
 
         self.snap_enable_cb = QCheckBox("Enabled")
         self.snap_enable_cb.setChecked(True)
         self.snap_enable_cb.setToolTip(
-            "Snap characters to other characters' edges and centres, to "
-            "even spacing between two characters, to the canvas edges "
-            "and centre, and to the grid below (lowest priority). Hold "
-            "Alt or Ctrl while dragging to suspend snapping temporarily."
+            "Snap to other characters' edges and centers, even spacing "
+            "between two characters, the canvas edges and center, and the "
+            "grid (lowest priority). Hold Alt or Ctrl while dragging to turn "
+            "snapping off."
         )
         self.snap_enable_cb.toggled.connect(self._on_snapping_toggled)
         form.addRow("Snapping:", self.snap_enable_cb)
@@ -2720,9 +2922,8 @@ undoable.</li>
         self.snap_spin.setValue(SNAP_GRID_DEFAULT)
         self.snap_spin.setSpecialValueText("Off")
         self.snap_spin.setToolTip(
-            "Fallback grid used when no character, edge or centre is "
-            "nearby. 0 disables grid snapping (smart snapping to other "
-            "characters still works)."
+            "Grid used when no character, edge or center is nearby. "
+            "0 turns off the grid; snapping to other characters still works."
         )
         self.snap_spin.valueChanged.connect(self._on_snap_changed)
         form.addRow("Grid size:", self.snap_spin)
@@ -2731,22 +2932,19 @@ undoable.</li>
         self.canvas_w_spin = QSpinBox()
         self.canvas_w_spin.setRange(1, 10000)
         self.canvas_w_spin.setValue(canvas_w)
-        self.canvas_w_spin.setToolTip("Image width in pixels.")
+        self.canvas_w_spin.setToolTip("Canvas width in pixels.")
         self.canvas_h_spin = QSpinBox()
         self.canvas_h_spin.setRange(1, 10000)
         self.canvas_h_spin.setValue(canvas_h)
-        self.canvas_h_spin.setToolTip("Image height in pixels.")
+        self.canvas_h_spin.setToolTip("Canvas height in pixels.")
         for spin in (self.canvas_w_spin, self.canvas_h_spin):
             spin.setKeyboardTracking(False)
             spin.valueChanged.connect(lambda _value: self._apply_canvas_size())
         apply_canvas_btn = QPushButton("Apply")
-        apply_canvas_btn.setToolTip("Resize the image to the given size.")
+        apply_canvas_btn.setToolTip("Resize the canvas to these dimensions.")
         apply_canvas_btn.clicked.connect(self._apply_canvas_size)
         crop_btn = QPushButton("Crop to Content")
-        crop_btn.setToolTip(
-            "Shrink the image so it tightly fits the visible "
-            "characters, cutting empty margins."
-        )
+        crop_btn.setToolTip("Trim the canvas around the visible characters.")
         crop_btn.clicked.connect(self._crop_to_content)
         canvas_row = QHBoxLayout()
         canvas_row.setSpacing(4)
@@ -2765,6 +2963,8 @@ undoable.</li>
         undo_sc.activated.connect(self._undo)
         redo_sc = QShortcut(QKeySequence.StandardKey.Redo, self)
         redo_sc.activated.connect(self._redo)
+        redo_alt_sc = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        redo_alt_sc.activated.connect(self._redo)
         save_sc = QShortcut(QKeySequence.StandardKey.Save, self)
         save_sc.activated.connect(self.export_image)
         del_sc = QShortcut(QKeySequence.StandardKey.Delete, self.view)
@@ -2779,8 +2979,7 @@ undoable.</li>
         fit_sc.activated.connect(self._fit_view)
         actual_sc = QShortcut(QKeySequence("Ctrl+1"), self)
         actual_sc.activated.connect(self._zoom_actual)
-        escape_sc = QShortcut(QKeySequence("Escape"), self.view)
-        escape_sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+        escape_sc = QShortcut(QKeySequence("Escape"), self)
         escape_sc.activated.connect(self._escape_pressed)
 
         select_all_sc = QShortcut(QKeySequence.StandardKey.SelectAll, self)
@@ -2817,12 +3016,16 @@ undoable.</li>
         self._sync_panel()
 
     def _select_all(self):
+        if self._in_canvas_gesture():
+            return
         for item in self.items:
             if item.isVisible():
                 item.setSelected(True)
 
     def _escape_pressed(self):
         if self.scene.cancel_marquee():
+            return
+        if self._in_canvas_gesture():
             return
         selected = self._selected()
         if selected:
@@ -2852,10 +3055,10 @@ undoable.</li>
         before = self._snapshot_selected()
         span = ROTATION_MAX - ROTATION_MIN
         for item in selected:
-            item.rotation = (
+            rotation = (
                 item.rotation + 90 * turns - ROTATION_MIN
             ) % span + ROTATION_MIN
-            item.update_pixmap()
+            item.set_rotation_centered(rotation)
         self._push(before)
         self._sync_panel()
 
@@ -2888,6 +3091,9 @@ undoable.</li>
             ni.flip_v = item.flip_v
             ni.opacity = item.opacity
             ni.hue_shift = item.hue_shift
+            ni.saturation = item.saturation
+            ni.brightness = item.brightness
+            ni.contrast = item.contrast
             ni.setZValue(item.zValue())
             self.scene.addItem(ni)
             self.items.append(ni)
@@ -2929,6 +3135,7 @@ undoable.</li>
     def _undo(self):
         if self._in_canvas_gesture() or self._in_slider_gesture():
             return
+        self._flush_all_debounced()
         if not self.undo_stack.undo(self._apply_all):
             return
         self._refresh_dirty_state()
@@ -2939,6 +3146,7 @@ undoable.</li>
     def _redo(self):
         if self._in_canvas_gesture() or self._in_slider_gesture():
             return
+        self._flush_all_debounced()
         if not self.undo_stack.redo(self._apply_all):
             return
         self._refresh_dirty_state()
@@ -2947,21 +3155,26 @@ undoable.</li>
         self._update_scene_rect()
 
     def _refresh_dirty_state(self):
+        doc = self._doc_signature()
         if self._exported_signature is None:
             initial = self._initial_signature
             visible = {
                 item: state
                 for item, state in self._capture_all().items()
-                if item in initial
+                if item in initial or item.isVisible()
             }
-            self._dirty = visible != initial
+            self._dirty = visible != initial or doc != self._initial_doc
             return
         capture = self._capture_all()
         exported_items = set(self._exported_signature)
         visible = {
-            item: state for item, state in capture.items() if item in exported_items
+            item: state
+            for item, state in capture.items()
+            if item in exported_items or item.isVisible()
         }
-        self._dirty = visible != self._exported_signature
+        self._dirty = (
+            visible != self._exported_signature or doc != self._exported_doc
+        )
 
     def _connect_selection(self):
         self.scene.selectionChanged.connect(self._sync_panel)
@@ -2973,7 +3186,12 @@ undoable.</li>
         QApplication.instance().paletteChanged.connect(self._on_palette_changed)
 
     def _on_palette_changed(self, _palette):
-        self._apply_chrome_style()
+        self._sync_state_button(
+            self.undo_btn, self.undo_stack.can_undo(), QPalette.ColorRole.Link
+        )
+        self._sync_state_button(
+            self.redo_btn, self.undo_stack.can_redo(), QPalette.ColorRole.LinkVisited
+        )
         self.scene._apply_band_palette()
         self.scene.invalidate(
             self.scene.sceneRect(), QGraphicsScene.SceneLayer.BackgroundLayer
@@ -3003,7 +3221,9 @@ undoable.</li>
                 if delta_x or delta_y:
                     item.dx += delta_x
                     item.dy += delta_y
-                    item._place()
+                    item._pending_center = None
+                    item._pending_origin = None
+                item._place()
             after = self._capture_all()
             changed = {
                 item: self._drag_before[item]
@@ -3014,11 +3234,12 @@ undoable.</li>
                 before_changed = {item: self._drag_before[item] for item in changed}
                 after_changed = {item: after[item] for item in changed}
                 layout = self._layout_params()
+                font_color = self.params["color"]
                 self.undo_stack.push(
-                    (before_changed, self.canvas_size, layout),
-                    (after_changed, self.canvas_size, layout),
+                    (before_changed, self.canvas_size, layout, font_color),
+                    (after_changed, self.canvas_size, layout, font_color),
                 )
-                self._dirty = True
+                self._refresh_dirty_state()
                 self._update_status_counts()
             self._drag_before = None
             self._drag_start_pos = None
@@ -3033,7 +3254,7 @@ undoable.</li>
                 names += f" … (+{len(selected) - 20} more)"
             self.selection_label.setText(names)
         else:
-            self.selection_label.setText("Nothing selected")
+            self.selection_label.setText("No character selected")
 
         for widget in (
             self.offset_x_spin,
@@ -3055,6 +3276,7 @@ undoable.</li>
             self.contrast_slider,
             self.contrast_spin,
             self.item_color_combo,
+            self.rotation_quality,
         ):
             widget.blockSignals(True)
         try:
@@ -3069,6 +3291,7 @@ undoable.</li>
                 self.scale_spin.setValue(first.scale_pct)
                 self.rotation_slider.setValue(first.rotation)
                 self.rotation_spin.setValue(first.rotation)
+                self.rotation_quality.setCurrentText(first.rotation_quality)
                 self.stretch_x_spin.setValue(first.stretch_x)
                 self.stretch_y_spin.setValue(first.stretch_y)
                 self.opacity_slider.setValue(first.opacity)
@@ -3081,6 +3304,10 @@ undoable.</li>
                 self.saturation_spin.setValue(first.saturation)
                 self.contrast_slider.setValue(first.contrast)
                 self.contrast_spin.setValue(first.contrast)
+            elif self.items:
+                self.rotation_quality.setCurrentText(
+                    self.items[0].rotation_quality
+                )
         finally:
             for widget in (
                 self.offset_x_spin,
@@ -3102,6 +3329,7 @@ undoable.</li>
                 self.contrast_slider,
                 self.contrast_spin,
                 self.item_color_combo,
+                self.rotation_quality,
             ):
                 widget.blockSignals(False)
 
@@ -3136,13 +3364,21 @@ undoable.</li>
         self._update_scene_rect()
         self.scene.transform_box.refresh()
 
-    def _apply_char_property(self, attr, value, push=True):
-        selected = [item for item in self._selected() if item.isVisible()]
+    def _apply_char_property(self, attr, value, push=True, items=None):
+        candidates = self._selected() if items is None else items
+        selected = [item for item in candidates if item.isVisible()]
         if not selected:
             return
-        before = self._snapshot_selected()
+        before = (
+            self._snapshot_selected()
+            if items is None
+            else {item: item.capture_state() for item in items}
+        )
         if attr == "scale_pct":
             self._scale_selection(selected, value)
+        elif attr == "rotation":
+            for item in selected:
+                item.set_rotation_centered(value)
         else:
             for item in selected:
                 setattr(item, attr, value)
@@ -3164,9 +3400,11 @@ undoable.</li>
             w, h = unrotated_render_size(
                 item.sprite, item.scale_pct, item.stretch_x, item.stretch_y
             )
+            if item.rotation % 360 == 0:
+                return (w, h), True
             if item.rotation % 180:
                 w, h = h, w
-            return (w, h), True
+            return (w + 1, h + 1), True
         ratio = item.scale_pct / (item._pixmap_scale or item.scale_pct)
         return (
             item.pixmap().width() * ratio,
@@ -3211,11 +3449,15 @@ undoable.</li>
             if exact:
                 w, h = size
                 item._pending_center = None
+                item._pending_origin = None
             else:
                 w, h = w0 * factor, h0 * factor
                 item._pending_center = QPointF(new_cx, new_cy)
+                item._pending_origin = None
             item.dx = round(new_cx - w / 2 - item.base_x)
             item.dy = round(new_cy - h / 2 - item.base_y)
+            if item._pending_center is not None:
+                item._pending_origin = (item.dx, item.dy)
             item.request_render()
 
     def _on_scale_slider_changed(self, value):
@@ -3323,7 +3565,7 @@ undoable.</li>
                 lambda checked=False, attr=attr: self._flush_debounced_property(attr)
             )
             self._debounce_timers[attr] = timer
-        self._debounced_properties[attr] = (value, push)
+        self._debounced_properties[attr] = (value, push, list(self._selected()))
         timer.start()
 
     def _flush_debounced_property(self, attr):
@@ -3335,7 +3577,9 @@ undoable.</li>
             self._debounce_timers[attr].start()
             return
         self._debounce_timers[attr].stop()
-        self._apply_char_property(attr, pending[0], push=pending[1])
+        self._apply_char_property(
+            attr, pending[0], push=pending[1], items=pending[2]
+        )
 
     def _flush_all_debounced(self):
         for attr in list(self._debounced_properties):
@@ -3359,7 +3603,7 @@ undoable.</li>
             self._push(before)
             for item in before:
                 item.prune_cache()
-            self._update_status_counts()
+            self._sync_panel()
 
     def _snap_rotation_value(self, value, shift_held=None):
         if shift_held is None:
@@ -3412,7 +3656,10 @@ undoable.</li>
             return
         before = self._snapshot_selected()
         for item in items:
-            item.apply_state(self._initial_signature[item])
+            state = list(self._initial_signature[item])
+            state[4] = item.base_x
+            state[5] = item.base_y
+            item.apply_state(tuple(state))
         self._push(before)
         self._sync_panel()
 
@@ -3444,23 +3691,33 @@ undoable.</li>
         return self._char_cache[cache_key]
 
     def _on_font_color_changed(self, color):
-        self.params["color"] = color
+        previous = self.params["color"]
+        if color == previous:
+            return
         if color not in self._color_paths:
             self._color_paths[color] = get_font_paths(self.params["font"], color)
+        for item in self.items:
+            self._sprite_for(item.char, color)
+        before = self._capture_all()
+        self.params["color"] = color
         self.font_paths = self._color_paths[color]
         for item in self.items:
             item.color_variant = color
             item.set_character(item.char)
             item.update_pixmap()
+        self._push(before, font_color_before=previous)
         self._sync_panel()
 
     def _on_item_color_changed(self, color):
         selected = [item for item in self._selected() if item.isVisible()]
         if not selected:
             return
-        before = self._snapshot_selected()
         if color not in self._color_paths:
             self._color_paths[color] = get_font_paths(self.params["font"], color)
+        for item in selected:
+            if item.color_variant != color:
+                self._sprite_for(item.char, color)
+        before = self._snapshot_selected()
         for item in selected:
             if item.color_variant == color:
                 continue
@@ -3519,9 +3776,9 @@ undoable.</li>
         box = QMessageBox(self)
         box.setWindowTitle("Characters Not Available")
         box.setText(
-            "These characters aren't available in the selected font:\n\n"
+            "These characters aren't in the selected font:\n\n"
             + " ".join(characters)
-            + "\n\nPick different characters, or check what the font supports."
+            + "\n\nChoose different characters, or check what the font supports."
         )
         view_button = box.addButton("View Supported Characters", QMessageBox.AcceptRole)
         box.addButton(QMessageBox.Ok)
@@ -3530,7 +3787,7 @@ undoable.</li>
             open_supported_characters(self)
 
     def _replace_with_string(self, item, chars):
-        sprites = [self._sprite_for(c) for c in chars]
+        sprites = [self._sprite_for(c, item.color_variant) for c in chars]
         before = {item: item.capture_state()}
         item_rect = self.scene._item_scene_rect(item)
         x = item_rect.left()
@@ -3568,6 +3825,10 @@ undoable.</li>
             ni.flip_v = item.flip_v
             ni.opacity = item.opacity
             ni.hue_shift = item.hue_shift
+            ni.saturation = item.saturation
+            ni.brightness = item.brightness
+            ni.contrast = item.contrast
+            ni.setZValue(item.zValue())
             self.scene.addItem(ni)
             self.items.append(ni)
             ni.setVisible(False)
@@ -3602,8 +3863,20 @@ undoable.</li>
         if attr == "scale_pct":
             self._scale_selection([item], CHAR_SCALE_DEFAULT)
         else:
-            item.rotation = 0
-            item.update_pixmap()
+            item.set_rotation_centered(0)
+        self._push(before)
+        self._sync_panel()
+
+    def _reset_selection_property(self, attr):
+        selected = [item for item in self._selected() if item.isVisible()]
+        if not selected:
+            return
+        before = {item: item.capture_state() for item in selected}
+        if attr == "scale_pct":
+            self._scale_selection(selected, CHAR_SCALE_DEFAULT)
+        else:
+            for item in selected:
+                item.set_rotation_centered(0)
         self._push(before)
         self._sync_panel()
 
@@ -3630,6 +3903,8 @@ undoable.</li>
         canvas_after=None,
         layout_before=None,
         layout_after=None,
+        font_color_before=None,
+        font_color_after=None,
     ):
         after = {item: item.capture_state() for item in before}
         changed = any(after[item] != state for item, state in before.items())
@@ -3639,21 +3914,38 @@ undoable.</li>
             self._layout_params() if layout_before is None else layout_before
         )
         layout_after = self._layout_params() if layout_after is None else layout_after
-        if canvas_before != canvas_after or layout_before != layout_after:
+        font_color_before = (
+            self.params["color"] if font_color_before is None else font_color_before
+        )
+        font_color_after = (
+            self.params["color"] if font_color_after is None else font_color_after
+        )
+        if (
+            canvas_before != canvas_after
+            or layout_before != layout_after
+            or font_color_before != font_color_after
+        ):
             changed = True
         if changed:
             self.undo_stack.push(
-                (before, canvas_before, layout_before),
-                (after, canvas_after, layout_after),
+                (before, canvas_before, layout_before, font_color_before),
+                (after, canvas_after, layout_after, font_color_after),
             )
-            if self._exported_signature is None:
-                self._dirty = True
-            else:
-                self._refresh_dirty_state()
+            self._refresh_dirty_state()
             self._update_status_counts()
 
     def _apply_all(self, entry):
-        snapshot, canvas, layout = entry
+        snapshot, canvas, layout, font_color = entry
+        if font_color != self.params["color"]:
+            self.params["color"] = font_color
+            if font_color not in self._color_paths:
+                self._color_paths[font_color] = get_font_paths(
+                    self.params["font"], font_color
+                )
+            self.font_paths = self._color_paths[font_color]
+            self.font_color_combo.blockSignals(True)
+            self.font_color_combo.setCurrentText(font_color)
+            self.font_color_combo.blockSignals(False)
         if layout != self._layout_params():
             (self.letter_spacing, self.line_spacing, self.baseline, self.align) = layout
             for widget, value in (
@@ -3680,7 +3972,7 @@ undoable.</li>
             return True
         box = QMessageBox(self)
         box.setWindowTitle("Unsaved Edits")
-        box.setText("You have unsaved edits. What would you like to do?")
+        box.setText("Save your edits before closing?")
         save_btn = box.addButton("Save Image", QMessageBox.ButtonRole.AcceptRole)
         discard_btn = box.addButton(
             "Discard Edits", QMessageBox.ButtonRole.DestructiveRole
@@ -3710,6 +4002,13 @@ undoable.</li>
 
     def _capture_all(self):
         return {item: item.capture_state() for item in self.items}
+
+    def _doc_signature(self):
+        return (
+            tuple(self.canvas_size),
+            self._layout_params(),
+            self.params["color"],
+        )
 
     def _on_layout_changed(self, _=None):
         layout_before = self._layout_params()
@@ -3741,7 +4040,7 @@ undoable.</li>
             layout_before=layout_before,
             layout_after=self._layout_params(),
         )
-        self._update_status_counts()
+        self._sync_panel()
 
     def _set_canvas_size(self, width, height):
         self.canvas_size = (width, height)
@@ -3777,15 +4076,14 @@ undoable.</li>
             QMessageBox.information(
                 self,
                 "Nothing to Crop To",
-                "Every character is hidden, so there is no content to "
-                "crop the image to.",
+                "All characters are hidden, so there is nothing to crop to.",
             )
             return
         union = self.scene._item_scene_rect(items[0])
         for item in items[1:]:
             union = union.united(self.scene._item_scene_rect(item))
-        left = max(0, floor(union.left()))
-        top = max(0, floor(union.top()))
+        left = floor(union.left())
+        top = floor(union.top())
         width = max(1, ceil(union.right()) - left)
         height = max(1, ceil(union.bottom()) - top)
         canvas_before = tuple(self.canvas_size)
@@ -3798,15 +4096,14 @@ undoable.</li>
             return
         before = self._capture_all()
         for item in self.items:
-            item.base_x -= left
-            item.base_y -= top
-            item._place()
+            item.set_base(item.base_x - left, item.base_y - top)
         self._set_canvas_size(width, height)
         self._push(
             before,
             canvas_before=canvas_before,
             canvas_after=(width, height),
         )
+        self._sync_panel()
 
     def _on_snap_changed(self, value):
         self.snap_grid = value
@@ -3816,12 +4113,15 @@ undoable.</li>
         )
 
     def _on_rotation_quality_changed(self, quality):
+        before = self._capture_all()
         for item in self.items:
             if item.rotation_quality != quality:
                 item.rotation_quality = quality
-                item.prune_cache()
-                if item.rotation:
+                if item.rotation % 90:
+                    item._pix_cache.clear()
                     item.update_pixmap()
+        self._push(before)
+        self._sync_panel()
 
     def _on_snapping_toggled(self, checked):
         self.scene.snapping_enabled = checked
@@ -3837,10 +4137,10 @@ undoable.</li>
         if load_config("skip_location_prompt", fallback=False):
             return
         box = QMessageBox(self)
-        box.setWindowTitle("Welcome to MetalSlugFontReborn!")
+        box.setWindowTitle("Save Location")
         box.setText(
-            "Your images will be saved to your Desktop by default.\n\n"
-            "Would you like to choose a different folder?"
+            f"Images are currently saved to:\n{self.params['save_path']}\n\n"
+            "Choose a different folder?"
         )
         box.setStandardButtons(
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
@@ -3854,6 +4154,11 @@ undoable.</li>
             )
             if path:
                 self.params["save_path"] = path
+                parent = self.parent()
+                if parent is not None and hasattr(parent, "save_path"):
+                    parent.save_path = Path(path)
+                    if hasattr(parent, "update_save_location_display"):
+                        parent.update_save_location_display()
         if remember.isChecked():
             save_config("skip_location_prompt", True)
 
@@ -3861,8 +4166,7 @@ undoable.</li>
         QMessageBox.warning(
             self,
             "Nothing to Export",
-            "All characters are hidden. Make at least one character "
-            "visible before saving the image.",
+            "All characters are hidden. Show at least one character before saving.",
         )
 
     def export_image(self):
@@ -3878,21 +4182,23 @@ undoable.</li>
             QMessageBox.critical(
                 self,
                 "Export Too Large",
-                f"The edited composition is too large to export:\n{e}",
+                f"This composition is too large to export:\n{e}",
             )
             return False
         except OSError as e:
             QMessageBox.critical(
                 self,
                 "Export Failed",
-                f"The image could not be saved:\n{e}\n\n"
-                "Check that the save location exists and is writable.",
+                f"Couldn't save the image:\n{e}\n\n"
+                "Check that the folder exists and is writable.",
             )
             return False
         if not summary:
             return False
         self._dirty = False
         self._exported_signature = self._capture_all()
+        self._exported_doc = self._doc_signature()
+        self._export_summary = summary
         self.status_dirty_label.setText(summary)
         return True
 
@@ -3943,10 +4249,10 @@ undoable.</li>
                 QMessageBox.warning(
                     self,
                     "Export Too Large",
-                    f"The composition spans {width} x {height} pixels "
+                    f"This image would be {width} x {height} pixels "
                     f"({width * scale} x {height * scale} after scaling), "
-                    "which is beyond what an image may hold. Move the "
-                    "characters closer together or lower the scale.",
+                    "which is larger than the system allows. Move the "
+                    "characters closer together or use a smaller scale.",
                 )
                 return ""
             canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))

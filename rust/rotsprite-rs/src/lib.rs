@@ -2,14 +2,11 @@
 const NEUTRAL: u32 = 0;
 const SCALE2X_PASSES: usize = 3;
 const SCALE2X_FACTOR: usize = 1 << SCALE2X_PASSES;
-const CLEANEDGE_FACTOR: usize = 4;
-const CLEANEDGE_LINE_WIDTH: f64 = 1.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     RotSprite,
     Nearest,
-    CleanEdge,
 }
 
 fn pack(r: u32, g: u32, b: u32, a: u32) -> u32 {
@@ -20,14 +17,31 @@ fn channel(px: u32, shift: u32) -> u32 {
     (px >> shift) & 0xFF
 }
 
-fn bytes_to_pixels(src: &[u8]) -> Vec<u32> {
-    src.chunks_exact(4)
-        .map(|c| pack(c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32))
-        .collect()
+fn try_neutral_vec(len: usize) -> Result<Vec<u32>, ()> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| ())?;
+    out.resize(len, NEUTRAL);
+    Ok(out)
 }
 
-fn pixels_to_bytes(pixels: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixels.len() * 4);
+fn bytes_to_pixels(src: &[u8]) -> Result<Vec<u32>, ()> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(src.len() / 4).map_err(|_| ())?;
+    for chunk in src.chunks_exact(4) {
+        out.push(pack(
+            chunk[0] as u32,
+            chunk[1] as u32,
+            chunk[2] as u32,
+            chunk[3] as u32,
+        ));
+    }
+    Ok(out)
+}
+
+fn pixels_to_bytes(pixels: &[u32]) -> Result<Vec<u8>, ()> {
+    let len = pixels.len().checked_mul(4).ok_or(())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| ())?;
     for &px in pixels {
         out.extend_from_slice(&[
             channel(px, 24) as u8,
@@ -36,504 +50,91 @@ fn pixels_to_bytes(pixels: &[u32]) -> Vec<u8> {
             channel(px, 0) as u8,
         ]);
     }
-    out
+    Ok(out)
 }
 
-fn scale2x_pass(src: &[u32], w: usize, h: usize) -> (Vec<u32>, usize, usize) {
+#[inline]
+fn epx_quad(p: u32, up: u32, down: u32, left: u32, right: u32) -> (u32, u32, u32, u32) {
+    let tl = if left == up && left != down && up != right {
+        up
+    } else {
+        p
+    };
+    let tr = if up == right && up != left && right != down {
+        right
+    } else {
+        p
+    };
+    let bl = if down == left && down != right && left != up {
+        left
+    } else {
+        p
+    };
+    let br = if right == down && right != up && down != left {
+        down
+    } else {
+        p
+    };
+    (tl, tr, bl, br)
+}
+
+fn scale2x_pass(src: &[u32], w: usize, h: usize) -> Result<(Vec<u32>, usize, usize), ()> {
     let ow = w * 2;
-    let mut out = vec![NEUTRAL; ow * h * 2];
+    let mut out = try_neutral_vec(ow * h * 2)?;
+    if w == 0 || h == 0 {
+        return Ok((out, ow, h * 2));
+    }
     for y in 0..h {
         let y_up = if y > 0 { y - 1 } else { 0 };
         let y_down = if y + 1 < h { y + 1 } else { y };
-        let row_up = y_up * w;
-        let row = y * w;
-        let row_down = y_down * w;
-        let out_row = y * 2 * ow;
-        let out_row2 = out_row + ow;
-        for x in 0..w {
-            let x_left = if x > 0 { x - 1 } else { 0 };
-            let x_right = if x + 1 < w { x + 1 } else { x };
-            let p = src[row + x];
-            let up = src[row_up + x];
-            let down = src[row_down + x];
-            let left = src[row + x_left];
-            let right = src[row + x_right];
+        let up_row = &src[y_up * w..y_up * w + w];
+        let row = &src[y * w..y * w + w];
+        let down_row = &src[y_down * w..y_down * w + w];
+        let out_start = y * 2 * ow;
+        let (out_top, out_bottom) = out[out_start..out_start + 2 * ow].split_at_mut(ow);
 
-            let tl = if left == up && left != down && up != right {
-                up
-            } else {
-                p
-            };
-            let tr = if up == right && up != left && right != down {
-                right
-            } else {
-                p
-            };
-            let bl = if down == left && down != right && left != up {
-                left
-            } else {
-                p
-            };
-            let br = if right == down && right != up && down != left {
-                down
-            } else {
-                p
-            };
-
-            out[out_row + x * 2] = tl;
-            out[out_row + x * 2 + 1] = tr;
-            out[out_row2 + x * 2] = bl;
-            out[out_row2 + x * 2 + 1] = br;
+        if w == 1 {
+            let p = row[0];
+            let (tl, tr, bl, br) = epx_quad(p, up_row[0], down_row[0], p, p);
+            out_top[0] = tl;
+            out_top[1] = tr;
+            out_bottom[0] = bl;
+            out_bottom[1] = br;
+            continue;
         }
-    }
-    (out, ow, h * 2)
-}
 
-// CleanEdge (torcado, MIT) ported from cleanEdge-shadertoy.glsl with
-// SLOPE and CLEANUP enabled, lineWidth 1.0, similarThreshold 0 and
-// highestColor white. It is not an Aseprite algorithm, so no golden test
-// covers it. Colours are (r, g, b, a) bytes. With a zero threshold,
-// "similar" is colour equality, or both transparent.
-type CeColour = (u8, u8, u8, u8);
+        let p = row[0];
+        let (tl, tr, bl, br) = epx_quad(p, up_row[0], down_row[0], p, row[1]);
+        out_top[0] = tl;
+        out_top[1] = tr;
+        out_bottom[0] = bl;
+        out_bottom[1] = br;
 
-fn ce_unpack(px: u32) -> CeColour {
-    (
-        ((px >> 24) & 0xFF) as u8,
-        ((px >> 16) & 0xFF) as u8,
-        ((px >> 8) & 0xFF) as u8,
-        (px & 0xFF) as u8,
-    )
-}
-
-fn ce_pack(c: CeColour) -> u32 {
-    pack(c.0 as u32, c.1 as u32, c.2 as u32, c.3 as u32)
-}
-
-fn ce_similar(a: CeColour, b: CeColour) -> bool {
-    (a.3 == 0 && b.3 == 0) || a == b
-}
-
-fn ce_similar3(a: CeColour, b: CeColour, c: CeColour) -> bool {
-    ce_similar(a, b) && ce_similar(b, c)
-}
-
-fn ce_similar4(a: CeColour, b: CeColour, c: CeColour, d: CeColour) -> bool {
-    ce_similar(a, b) && ce_similar(b, c) && ce_similar(c, d)
-}
-
-fn ce_cd(a: CeColour, b: CeColour) -> f64 {
-    let r = (a.0 as f64 - b.0 as f64) / 255.0;
-    let g = (a.1 as f64 - b.1 as f64) / 255.0;
-    let bl = (a.2 as f64 - b.2 as f64) / 255.0;
-    let al = (a.3 as f64 - b.3 as f64) / 255.0;
-    (r * r + g * g + bl * bl + al * al).sqrt()
-}
-
-fn ce_higher(a: CeColour, b: CeColour) -> bool {
-    if ce_similar(a, b) {
-        return false;
-    }
-    if a.3 == b.3 {
-        let da = (255 - a.0) as i64 * (255 - a.0) as i64
-            + (255 - a.1) as i64 * (255 - a.1) as i64
-            + (255 - a.2) as i64 * (255 - a.2) as i64;
-        let db = (255 - b.0) as i64 * (255 - b.0) as i64
-            + (255 - b.1) as i64 * (255 - b.1) as i64
-            + (255 - b.2) as i64 * (255 - b.2) as i64;
-        da < db
-    } else {
-        a.3 > b.3
-    }
-}
-
-fn ce_dist_to_line(
-    test_pt: (f64, f64),
-    pt1: (f64, f64),
-    pt2: (f64, f64),
-    direction: (f64, f64),
-) -> f64 {
-    let line_x = pt2.0 - pt1.0;
-    let line_y = pt2.1 - pt1.1;
-    let perp_x = line_y;
-    let perp_y = -line_x;
-    let length = (perp_x * perp_x + perp_y * perp_y).sqrt();
-    let sign = if perp_x * direction.0 + perp_y * direction.1 > 0.0 {
-        1.0
-    } else {
-        -1.0
-    };
-    let to_x = pt1.0 - test_pt.0;
-    let to_y = pt1.1 - test_pt.1;
-    sign * ((perp_x / length) * to_x + (perp_y / length) * to_y)
-}
-
-fn ce_add(
-    base: (f64, f64),
-    offset: (f64, f64),
-    point_dir: (f64, f64),
-) -> (f64, f64) {
-    (
-        base.0 + offset.0 * point_dir.0,
-        base.1 + offset.1 * point_dir.1,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ce_slice_dist(
-    point: (f64, f64),
-    main_dir: (f64, f64),
-    point_dir: (f64, f64),
-    ub: CeColour,
-    u: CeColour,
-    uf: CeColour,
-    uff: CeColour,
-    b: CeColour,
-    c: CeColour,
-    f: CeColour,
-    ff: CeColour,
-    db: CeColour,
-    d: CeColour,
-    df: CeColour,
-    dff: CeColour,
-    ddb: CeColour,
-    dd: CeColour,
-    ddf: CeColour,
-) -> Option<CeColour> {
-    let line_width = CLEANEDGE_LINE_WIDTH.clamp(0.45, 1.142);
-    let point = (
-        main_dir.0 * (point.0 - 0.5) + 0.5,
-        main_dir.1 * (point.1 - 0.5) + 0.5,
-    );
-    let dist_against =
-        4.0 * ce_cd(f, d) + ce_cd(uf, c) + ce_cd(c, db) + ce_cd(ff, df) + ce_cd(df, dd);
-    let dist_towards =
-        4.0 * ce_cd(c, df) + ce_cd(u, f) + ce_cd(f, dff) + ce_cd(b, d) + ce_cd(d, ddf);
-    let mut should_slice = dist_against < dist_towards
-        || (dist_against < dist_towards + 0.001 && !ce_higher(c, f));
-    if ce_similar4(f, d, b, u) && ce_similar4(uf, df, db, ub) && !ce_similar(c, f) {
-        should_slice = false;
-    }
-    if !should_slice {
-        return None;
-    }
-
-    let mut dist: f64;
-    let mut flip = false;    let center = (0.5f64, 0.5f64);
-    let neg = (-point_dir.0, -point_dir.1);
-
-    if ce_similar3(f, d, db) && !ce_similar3(f, d, b) && !ce_similar(uf, db) {
-        if ce_similar(c, df) && ce_higher(c, f) {
-        } else {
-            if ce_higher(c, f) {
-                flip = true;
-            }
-            if ce_similar(u, f) && !ce_similar(c, df) && !ce_higher(c, u) {
-                flip = true;
-            }
-        }
-        if flip {
-            dist = line_width
-                - ce_dist_to_line(
-                    point,
-                    ce_add(center, (1.5, -1.0), point_dir),
-                    ce_add(center, (-0.5, 0.0), point_dir),
-                    neg,
-                );
-        } else {
-            dist = ce_dist_to_line(
-                point,
-                ce_add(center, (1.5, 0.0), point_dir),
-                ce_add(center, (-0.5, 1.0), point_dir),
-                point_dir,
-            );
-        }
-        if !flip
-            && ce_similar(c, uf)
-            && !(ce_similar3(c, uf, uff)
-                && !ce_similar3(c, uf, ff)
-                && !ce_similar(d, uff))
+        for (i, (top, bottom)) in out_top[2..(w - 1) * 2]
+            .chunks_exact_mut(2)
+            .zip(out_bottom[2..(w - 1) * 2].chunks_exact_mut(2))
+            .enumerate()
         {
-            let dist2 = ce_dist_to_line(
-                point,
-                ce_add(center, (2.0, -1.0), point_dir),
-                ce_add(center, (0.0, 1.0), point_dir),
-                point_dir,
-            );
-            dist = dist.min(dist2);
+            let x = i + 1;
+            let p = row[x];
+            let (tl, tr, bl, br) =
+                epx_quad(p, up_row[x], down_row[x], row[x - 1], row[x + 1]);
+            top[0] = tl;
+            top[1] = tr;
+            bottom[0] = bl;
+            bottom[1] = br;
         }
-        dist -= line_width / 2.0;
-        return if dist <= 0.0 {
-            Some(if ce_cd(c, f) <= ce_cd(c, d) { f } else { d })
-        } else {
-            None
-        };
+
+        let x = w - 1;
+        let p = row[x];
+        let (tl, tr, bl, br) = epx_quad(p, up_row[x], down_row[x], row[x - 1], p);
+        let xi = x * 2;
+        out_top[xi] = tl;
+        out_top[xi + 1] = tr;
+        out_bottom[xi] = bl;
+        out_bottom[xi + 1] = br;
     }
-
-    if ce_similar3(uf, f, d) && !ce_similar3(u, f, d) && !ce_similar(uf, db) {
-        if ce_similar(c, df) && ce_higher(c, d) {
-        } else {
-            if ce_higher(c, d) {
-                flip = true;
-            }
-            if ce_similar(b, d) && !ce_similar(c, df) && !ce_higher(c, d) {
-                flip = true;
-            }
-        }
-        if flip {
-            dist = line_width
-                - ce_dist_to_line(
-                    point,
-                    ce_add(center, (0.0, -0.5), point_dir),
-                    ce_add(center, (-1.0, 1.5), point_dir),
-                    neg,
-                );
-        } else {
-            dist = ce_dist_to_line(
-                point,
-                ce_add(center, (1.0, -0.5), point_dir),
-                ce_add(center, (0.0, 1.5), point_dir),
-                point_dir,
-            );
-        }
-        if !flip
-            && ce_similar(c, db)
-            && !(ce_similar3(c, db, ddb)
-                && !ce_similar3(c, db, dd)
-                && !ce_similar(f, ddb))
-        {
-            let dist2 = ce_dist_to_line(
-                point,
-                ce_add(center, (1.0, 0.0), point_dir),
-                ce_add(center, (-1.0, 2.0), point_dir),
-                point_dir,
-            );
-            dist = dist.min(dist2);
-        }
-        dist -= line_width / 2.0;
-        return if dist <= 0.0 {
-            Some(if ce_cd(c, f) <= ce_cd(c, d) { f } else { d })
-        } else {
-            None
-        };
-    }
-
-    if ce_similar(f, d) {
-        if ce_similar(c, df) && ce_higher(c, f) {
-            if !ce_similar(c, dd) && !ce_similar(c, ff) {
-                flip = true;
-            }
-        } else {
-            if ce_higher(c, f) {
-                flip = true;
-            }
-            if !ce_similar(c, b) && ce_similar4(b, f, d, u) {
-                flip = true;
-            }
-        }
-        if (ce_similar(f, db) && ce_similar3(u, f, df))
-            || (ce_similar(uf, d) && ce_similar3(b, d, df))
-        {
-            if !ce_similar(c, df) {
-                flip = true;
-            }
-        }
-        if flip {
-            dist = line_width
-                - ce_dist_to_line(
-                    point,
-                    ce_add(center, (1.0, -1.0), point_dir),
-                    ce_add(center, (-1.0, 1.0), point_dir),
-                    neg,
-                );
-        } else {
-            dist = ce_dist_to_line(
-                point,
-                ce_add(center, (1.0, 0.0), point_dir),
-                ce_add(center, (0.0, 1.0), point_dir),
-                point_dir,
-            );
-        }
-        if !flip
-            && ce_similar3(c, uf, uff)
-            && !ce_similar3(c, uf, ff)
-            && !ce_similar(d, uff)
-        {
-            let dist2 = ce_dist_to_line(
-                point,
-                ce_add(center, (1.5, 0.0), point_dir),
-                ce_add(center, (-0.5, 1.0), point_dir),
-                point_dir,
-            );
-            dist = dist.max(dist2);
-        }
-        if !flip
-            && ce_similar3(ddb, db, c)
-            && !ce_similar3(dd, db, c)
-            && !ce_similar(ddb, f)
-        {
-            let dist2 = ce_dist_to_line(
-                point,
-                ce_add(center, (1.0, -0.5), point_dir),
-                ce_add(center, (0.0, 1.5), point_dir),
-                point_dir,
-            );
-            dist = dist.max(dist2);
-        }
-        dist -= line_width / 2.0;
-        return if dist <= 0.0 {
-            Some(if ce_cd(c, f) <= ce_cd(c, d) { f } else { d })
-        } else {
-            None
-        };
-    }
-
-    if ce_similar3(ff, df, d) && !ce_similar3(ff, df, c) && !ce_similar(uff, d) {
-        if ce_similar(f, dff) && ce_higher(f, ff) {
-        } else {
-            if ce_higher(f, ff) {
-                flip = true;
-            }
-            if ce_similar(uf, ff) && !ce_similar(f, dff) && !ce_higher(f, uf) {
-                flip = true;
-            }
-        }
-        if flip {
-            dist = line_width
-                - ce_dist_to_line(
-                    point,
-                    ce_add(center, (2.5, -1.0), point_dir),
-                    ce_add(center, (0.5, 0.0), point_dir),
-                    neg,
-                );
-        } else {
-            dist = ce_dist_to_line(
-                point,
-                ce_add(center, (2.5, 0.0), point_dir),
-                ce_add(center, (0.5, 1.0), point_dir),
-                point_dir,
-            );
-        }
-        dist -= line_width / 2.0;
-        return if dist <= 0.0 {
-            Some(if ce_cd(f, ff) <= ce_cd(f, df) { ff } else { df })
-        } else {
-            None
-        };
-    }
-
-    if ce_similar3(f, df, dd) && !ce_similar3(c, df, dd) && !ce_similar(f, ddb) {
-        if ce_similar(d, ddf) && ce_higher(d, dd) {
-        } else {
-            if ce_higher(d, dd) {
-                flip = true;
-            }
-            if ce_similar(db, dd) && !ce_similar(d, ddf) && !ce_higher(d, dd) {
-                flip = true;
-            }
-        }
-        if flip {
-            dist = line_width
-                - ce_dist_to_line(
-                    point,
-                    ce_add(center, (0.0, 0.5), point_dir),
-                    ce_add(center, (-1.0, 2.5), point_dir),
-                    neg,
-                );
-        } else {
-            dist = ce_dist_to_line(
-                point,
-                ce_add(center, (1.0, 0.5), point_dir),
-                ce_add(center, (0.0, 2.5), point_dir),
-                point_dir,
-            );
-        }
-        dist -= line_width / 2.0;
-        return if dist <= 0.0 {
-            Some(if ce_cd(d, df) <= ce_cd(d, dd) { df } else { dd })
-        } else {
-            None
-        };
-    }
-
-    None
-}
-
-fn clean_edge_upscale(src: &[u32], w: usize, h: usize) -> (Vec<u32>, usize, usize) {
-    // The shader is a magnification filter: each input pixel becomes
-    // CLEANEDGE_FACTOR x CLEANEDGE_FACTOR output pixels, each with its own
-    // local position ((sub + 0.5) / factor) and quadrant. Neighbours are
-    // input texels.
-    let ow = w * CLEANEDGE_FACTOR;
-    let oh = h * CLEANEDGE_FACTOR;
-    let mut out = vec![NEUTRAL; ow * oh];
-    for oy in 0..oh {
-        let iy = oy / CLEANEDGE_FACTOR;
-        let ly = ((CLEANEDGE_FACTOR - 1 - (oy % CLEANEDGE_FACTOR)) as f64 + 0.5)
-            / CLEANEDGE_FACTOR as f64;
-        for ox in 0..ow {
-            let ix = ox / CLEANEDGE_FACTOR;
-            let lx = ((ox % CLEANEDGE_FACTOR) as f64 + 0.5) / CLEANEDGE_FACTOR as f64;
-            let point = (lx, ly);
-            let point_dir = (
-                if lx >= 0.5 { 1.0 } else { -1.0 },
-                if ly >= 0.5 { 1.0 } else { -1.0 },
-            );
-            let sample = |dx: i64, dy: i64| -> CeColour {
-                let sx = (ix as i64 + dx * point_dir.0 as i64).clamp(0, w as i64 - 1) as usize;
-                let sy = (iy as i64 - dy * point_dir.1 as i64).clamp(0, h as i64 - 1) as usize;
-                ce_unpack(src[sy * w + sx])
-            };
-            let uub = sample(-1, -2);
-            let uu = sample(0, -2);
-            let uuf = sample(1, -2);
-            let ubb = sample(-2, -2);
-            let ub = sample(-1, -1);
-            let u = sample(0, -1);
-            let uf = sample(1, -1);
-            let uff = sample(2, -1);
-            let bb = sample(-2, 0);
-            let b = sample(-1, 0);
-            let c = sample(0, 0);
-            let f = sample(1, 0);
-            let ff = sample(2, 0);
-            let dbb = sample(-2, 1);
-            let db = sample(-1, 1);
-            let d = sample(0, 1);
-            let df = sample(1, 1);
-            let dff = sample(2, 1);
-            let ddb = sample(-1, 2);
-            let dd = sample(0, 2);
-            let ddf = sample(1, 2);
-
-            let mut colour = c;
-            if let Some(col) = ce_slice_dist(
-                point,
-                (1.0, 1.0),
-                point_dir,
-                ub, u, uf, uff, b, c, f, ff, db, d, df, dff, ddb, dd, ddf,
-            ) {
-                colour = col;
-            }
-            if let Some(col) = ce_slice_dist(
-                point,
-                (-1.0, 1.0),
-                point_dir,
-                uf, u, ub, ubb, f, c, b, bb, df, d, db, dbb, ddf, dd, ddb,
-            ) {
-                colour = col;
-            }
-            if let Some(col) = ce_slice_dist(
-                point,
-                (1.0, -1.0),
-                point_dir,
-                db, d, df, dff, b, c, f, ff, ub, u, uf, uff, uub, uu, uuf,
-            ) {
-                colour = col;
-            }
-            out[oy * ow + ox] = ce_pack(colour);
-        }
-    }
-    (out, ow, oh)
+    Ok((out, ow, h * 2))
 }
 
 fn round5(value: f32) -> f32 {
@@ -699,10 +300,10 @@ fn parallelogram(
     dw: usize,
     dh: usize,
     corners: &[(i64, i64); 4],
-) -> Vec<u32> {
-    let mut out = vec![NEUTRAL; dw * dh];
+) -> Result<Vec<u32>, ()> {
+    let mut out = try_neutral_vec(dw * dh)?;
     if dw == 0 || dh == 0 {
-        return out;
+        return Ok(out);
     }
 
     let xs: [i64; 4] = [
@@ -759,10 +360,10 @@ fn parallelogram(
     let clip_left = 0i64;
     let clip_right = ((dw as i64) << 16) - 1;
     if left_x > clip_right && top_x > clip_right && bottom_x > clip_right {
-        return out;
+        return Ok(out);
     }
     if right_x < clip_left && top_x < clip_left && bottom_x < clip_left {
-        return out;
+        return Ok(out);
     }
 
     let mut clip_bottom = (bottom_y + 0x8000) >> 16;
@@ -774,7 +375,7 @@ fn parallelogram(
         bmp_y = 0;
     }
     if bmp_y >= clip_bottom {
-        return out;
+        return Ok(out);
     }
 
     let mut extra = (bmp_y << 16) + 0x8000 - top_y;
@@ -799,7 +400,7 @@ fn parallelogram(
     let den_dy = (xs[3] - xs[0]) as f64 * (ys[1] - ys[0]) as f64
         - (xs[1] - xs[0]) as f64 * (ys[3] - ys[0]) as f64;
     if den_dx == 0.0 || den_dy == 0.0 {
-        return out;
+        return Ok(out);
     }
     let spr_dx = ((ys[3] - ys[0]) as f64 * 65536.0 * (65536.0 * sw as f64) / den_dx) as i64;
     let spr_dy = ((ys[1] - ys[0]) as f64 * 65536.0 * (65536.0 * sh as f64) / den_dy) as i64;
@@ -859,11 +460,16 @@ fn parallelogram(
                 let mut u = l_spr_x_round;
                 let mut v = l_spr_y_round;
                 let row = bmp_y as usize * dw;
-                for x in x0..=x1 {
+                let x0 = x0 as usize;
+                let x1 = x1 as usize;
+                let dst = &mut out[row + x0..=row + x1];
+                let sw_i = sw as i64;
+                let sh_i = sh as i64;
+                for pixel in dst {
                     let su = u >> 16;
                     let sv = v >> 16;
-                    if su >= 0 && su < sw as i64 && sv >= 0 && sv < sh as i64 {
-                        out[row + x as usize] = src[sv as usize * sw + su as usize];
+                    if su >= 0 && su < sw_i && sv >= 0 && sv < sh_i {
+                        *pixel = src[sv as usize * sw + su as usize];
                     }
                     u += spr_dx;
                     v += spr_dy;
@@ -878,51 +484,56 @@ fn parallelogram(
         r_bmp_x += r_bmp_dx;
     }
 
-    out
+    Ok(out)
 }
 
-fn scale_axis(src_n: usize, dst_n: usize) -> Vec<usize> {
+fn scale_axis(src_n: usize, dst_n: usize) -> Result<Vec<usize>, ()> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(dst_n).map_err(|_| ())?;
     if dst_n <= 1 || src_n <= 1 {
-        return vec![0; dst_n];
+        out.resize(dst_n, 0);
+        return Ok(out);
     }
     let step = fixdiv(((src_n - 1) as i64) << 16, ((dst_n - 1) as i64) << 16);
-    (0..dst_n)
-        .map(|i| {
-            let x = i as i64 * step;
-            ((x >> 16) + ((x & 0x8000) >> 15)) as usize
-        })
-        .collect()
+    for i in 0..dst_n {
+        let x = i as i64 * step;
+        out.push(((x >> 16) + ((x & 0x8000) >> 15)) as usize);
+    }
+    Ok(out)
 }
 
-fn scale_point(src: &[u32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u32> {
-    let mut out = vec![NEUTRAL; dw * dh];
-    let xs = scale_axis(sw, dw);
-    let ys = scale_axis(sh, dh);
-    for y in 0..dh {
-        let sy = ys[y];
-        if sy >= sh {
-            continue;
-        }
-        let src_row = sy * sw;
-        let dst_row = y * dw;
-        for x in 0..dw {
-            let sx = xs[x];
-            if sx < sw {
-                out[dst_row + x] = src[src_row + sx];
-            }
-        }
-    }
-    out
+fn near_right_angle(angle: f64) -> bool {
+    let remainder = angle.abs() % 90.0;
+    remainder < 0.01 || (remainder - 90.0).abs() < 0.01
 }
 
-fn quarter_turn_cw(src: &[u32], w: usize, h: usize) -> (Vec<u32>, usize, usize) {
-    let mut out = vec![NEUTRAL; src.len()];
-    for y in 0..h {
-        for x in 0..w {
-            out[x * h + (h - 1 - y)] = src[y * w + x];
+fn rotate_impl(
+    src: &[u32],
+    w: usize,
+    h: usize,
+    angle_deg: f64,
+    mode: Mode,
+    force_rotsprite: bool,
+) -> Result<(Vec<u32>, usize, usize), ()> {
+    let angle = angle_deg.rem_euclid(360.0);
+    let angle = if angle > 180.0 { angle - 360.0 } else { angle };
+    let mode = if !force_rotsprite && near_right_angle(angle) {
+        Mode::Nearest
+    } else {
+        mode
+    };
+    let (out_w, out_h, corners) = rotation_geometry(w, h, angle);
+    let result = match mode {
+        Mode::Nearest => rotate_nearest(src, w, h, out_w, out_h, &corners),
+        Mode::RotSprite => rotate_rotsprite(src, w, h, out_w, out_h, &corners),
+    };
+    match result {
+        Ok(rotated) => Ok(rotated),
+        Err(()) if mode != Mode::Nearest => {
+            rotate_nearest(src, w, h, out_w, out_h, &corners)
         }
+        Err(()) => Err(()),
     }
-    (out, h, w)
 }
 
 pub fn rotate(
@@ -932,29 +543,7 @@ pub fn rotate(
     angle_deg: f64,
     mode: Mode,
 ) -> (Vec<u32>, usize, usize) {
-    let angle = angle_deg.rem_euclid(360.0);
-    if angle == 0.0 {
-        return (src.to_vec(), w, h);
-    }
-    if angle % 90.0 == 0.0 {
-        let mut pixels = src.to_vec();
-        let (mut cw, mut ch) = (w, h);
-        for _ in 0..(angle / 90.0) as usize {
-            let (next, nw, nh) = quarter_turn_cw(&pixels, cw, ch);
-            pixels = next;
-            cw = nw;
-            ch = nh;
-        }
-        return (pixels, cw, ch);
-    }
-    let angle = if angle > 180.0 { angle - 360.0 } else { angle };
-
-    let (out_w, out_h, corners) = rotation_geometry(w, h, angle);
-    match mode {
-        Mode::Nearest => rotate_nearest(src, w, h, out_w, out_h, &corners),
-        Mode::CleanEdge => rotate_cleanedge(src, w, h, out_w, out_h, &corners),
-        Mode::RotSprite => rotate_rotsprite(src, w, h, out_w, out_h, &corners),
-    }
+    rotate_impl(src, w, h, angle_deg, mode, false).expect("rotation allocation failed")
 }
 
 fn rotate_upscaled(
@@ -965,19 +554,31 @@ fn rotate_upscaled(
     out_w: usize,
     out_h: usize,
     corners: &[(i64, i64); 4],
-) -> Vec<u32> {
-    let xs: Vec<i64> = corners.iter().map(|c| c.0).collect();
-    let ys: Vec<i64> = corners.iter().map(|c| c.1).collect();
-    let xmin = *xs.iter().min().unwrap();
-    let xmax = *xs.iter().max().unwrap();
-    let ymin = *ys.iter().min().unwrap();
-    let ymax = *ys.iter().max().unwrap();
+) -> Result<Vec<u32>, ()> {
+    let mut xmin = corners[0].0;
+    let mut xmax = xmin;
+    let mut ymin = corners[0].1;
+    let mut ymax = ymin;
+    for &(x, y) in corners {
+        if x < xmin {
+            xmin = x;
+        }
+        if x > xmax {
+            xmax = x;
+        }
+        if y < ymin {
+            ymin = y;
+        }
+        if y > ymax {
+            ymax = y;
+        }
+    }
     let rot_w = (xmax - xmin) as usize;
     let rot_h = (ymax - ymin) as usize;
     let dst_w = rot_w.min((out_w as i64 - xmin).max(0) as usize);
     let dst_h = rot_h.min((out_h as i64 - ymin).max(0) as usize);
 
-    let mut out = vec![NEUTRAL; out_w * out_h];
+    let mut out = try_neutral_vec(out_w * out_h)?;
     if rot_w > 0 && rot_h > 0 && dst_w > 0 && dst_h > 0 {
         let mut scaled = [(0i64, 0i64); 4];
         for (i, &(x, y)) in corners.iter().enumerate() {
@@ -986,30 +587,29 @@ fn rotate_upscaled(
                 (y - ymin) * factor as i64,
             );
         }
-        let rotated = parallelogram(
-            pixels,
-            uw,
-            uh,
-            rot_w * factor,
-            rot_h * factor,
-            &scaled,
-        );
-        let content = scale_point(
-            &rotated,
-            rot_w * factor,
-            rot_h * factor,
-            dst_w,
-            dst_h,
-        );
+        let scaled_w = rot_w * factor;
+        let scaled_h = rot_h * factor;
+        let rotated = parallelogram(pixels, uw, uh, scaled_w, scaled_h, &scaled)?;
+        let xs = scale_axis(scaled_w, dst_w)?;
+        let ys = scale_axis(scaled_h, dst_h)?;
         let xmin = xmin as usize;
         let ymin = ymin as usize;
         for y in 0..dst_h {
-            let dst = (ymin + y) * out_w + xmin;
-            let s = y * dst_w;
-            out[dst..dst + dst_w].copy_from_slice(&content[s..s + dst_w]);
+            let sy = ys[y];
+            if sy >= scaled_h {
+                continue;
+            }
+            let src_row = sy * scaled_w;
+            let dst_row = (ymin + y) * out_w + xmin;
+            for x in 0..dst_w {
+                let sx = xs[x];
+                if sx < scaled_w {
+                    out[dst_row + x] = rotated[src_row + sx];
+                }
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 fn rotate_nearest(
@@ -1019,12 +619,12 @@ fn rotate_nearest(
     out_w: usize,
     out_h: usize,
     corners: &[(i64, i64); 4],
-) -> (Vec<u32>, usize, usize) {
-    (
-        parallelogram(src, w, h, out_w, out_h, corners),
+) -> Result<(Vec<u32>, usize, usize), ()> {
+    Ok((
+        parallelogram(src, w, h, out_w, out_h, corners)?,
         out_w,
         out_h,
-    )
+    ))
 }
 
 fn rotate_rotsprite(
@@ -1034,44 +634,19 @@ fn rotate_rotsprite(
     out_w: usize,
     out_h: usize,
     corners: &[(i64, i64); 4],
-) -> (Vec<u32>, usize, usize) {
-    let mut pixels = src.to_vec();
-    let (mut uw, mut uh) = (w, h);
-    for _ in 0..SCALE2X_PASSES {
-        let (up, nw, nh) = scale2x_pass(&pixels, uw, uh);
+) -> Result<(Vec<u32>, usize, usize), ()> {
+    let (mut pixels, mut uw, mut uh) = scale2x_pass(src, w, h)?;
+    for _ in 1..SCALE2X_PASSES {
+        let (up, nw, nh) = scale2x_pass(&pixels, uw, uh)?;
         pixels = up;
         uw = nw;
         uh = nh;
     }
-    (
-        rotate_upscaled(&pixels, uw, uh, SCALE2X_FACTOR, out_w, out_h, corners),
+    Ok((
+        rotate_upscaled(&pixels, uw, uh, SCALE2X_FACTOR, out_w, out_h, corners)?,
         out_w,
         out_h,
-    )
-}
-
-fn rotate_cleanedge(
-    src: &[u32],
-    w: usize,
-    h: usize,
-    out_w: usize,
-    out_h: usize,
-    corners: &[(i64, i64); 4],
-) -> (Vec<u32>, usize, usize) {
-    let (pixels, uw, uh) = clean_edge_upscale(src, w, h);
-    (
-        rotate_upscaled(
-            &pixels,
-            uw,
-            uh,
-            CLEANEDGE_FACTOR,
-            out_w,
-            out_h,
-            corners,
-        ),
-        out_w,
-        out_h,
-    )
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -1085,6 +660,7 @@ pub extern "C" fn msfr_rotate(
     h: u32,
     angle_deg: f64,
     mode: u32,
+    force_rotsprite: u32,
     out: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
@@ -1102,13 +678,28 @@ pub extern "C" fn msfr_rotate(
     let pixel_mode = match mode {
         0 => Mode::RotSprite,
         1 => Mode::Nearest,
-        2 => Mode::CleanEdge,
         _ => return 1,
     };
 
-    let pixels = bytes_to_pixels(src_bytes);
-    let (rotated, rw, rh) = crate::rotate(&pixels, w as usize, h as usize, angle_deg, pixel_mode);
-    let rgba = pixels_to_bytes(&rotated);
+    let pixels = match bytes_to_pixels(src_bytes) {
+        Ok(pixels) => pixels,
+        Err(()) => return 3,
+    };
+    let (rotated, rw, rh) = match rotate_impl(
+        &pixels,
+        w as usize,
+        h as usize,
+        angle_deg,
+        pixel_mode,
+        force_rotsprite != 0,
+    ) {
+        Ok(rotated) => rotated,
+        Err(()) => return 3,
+    };
+    let rgba = match pixels_to_bytes(&rotated) {
+        Ok(rgba) => rgba,
+        Err(()) => return 3,
+    };
     if rgba.len() > out_cap {
         return 2;
     }
@@ -1131,22 +722,10 @@ mod tests {
     fn solid_image_stays_solid() {
         let src = vec![SOLID; 12 * 7];
         for &angle in &[17.0, 45.0, 90.0, 260.0] {
-            for &mode in &[Mode::RotSprite, Mode::Nearest, Mode::CleanEdge] {
+            for &mode in &[Mode::RotSprite, Mode::Nearest] {
                 let (out, ow, oh) = rotate(&src, 12, 7, angle, mode);
                 assert_eq!(ow * oh, out.len());
                 assert!(out.iter().all(|&px| px == SOLID || px == NEUTRAL));
-            }
-        }
-    }
-
-    #[test]
-    fn quarter_turns_are_exact() {
-        let src: Vec<u32> = (0..12).collect();
-        let (out, ow, oh) = quarter_turn_cw(&src, 3, 4);
-        assert_eq!((ow, oh), (4, 3));
-        for y in 0..4 {
-            for x in 0..3 {
-                assert_eq!(out[x * 4 + (4 - 1 - y)], src[y * 3 + x]);
             }
         }
     }
@@ -1159,7 +738,7 @@ mod tests {
         }
         let allowed: std::collections::HashSet<u32> = src.iter().copied().collect();
         for &angle in &[15.0, 33.0, 77.0, 205.0, 300.0] {
-            for mode in [Mode::RotSprite, Mode::Nearest, Mode::CleanEdge] {
+            for mode in [Mode::RotSprite, Mode::Nearest] {
                 let (out, _ow, _oh) = rotate(&src, 8, 8, angle, mode);
                 assert!(
                     out.iter().all(|px| allowed.contains(px) || *px == NEUTRAL),
@@ -1175,17 +754,56 @@ mod tests {
         for &angle in &[20.0, 55.0, 150.0] {
             let (high, hw, hh) = rotate(&src, 10, 6, angle, Mode::RotSprite);
             let (near, nw, nh) = rotate(&src, 10, 6, angle, Mode::Nearest);
-            let (clean, cw, ch) = rotate(&src, 10, 6, angle, Mode::CleanEdge);
             assert_eq!((hw, hh), (nw, nh));
-            assert_eq!((hw, hh), (cw, ch));
-            for out in [&high, &near, &clean] {
+            for out in [&high, &near] {
                 assert!(out.iter().all(|&px| px == SOLID || px == NEUTRAL));
             }
         }
     }
 
     #[test]
-    fn rotate_is_deterministic() {
+    fn quarter_turns_use_padded_canvas() {
+        let src: Vec<u32> = (0..12).collect();
+        for (angle, expected_size) in [
+            (0.0, (5, 4)),
+            (90.0, (4, 5)),
+            (180.0, (5, 4)),
+            (270.0, (4, 5)),
+        ] {
+            let nearest = rotate(&src, 4, 3, angle, Mode::Nearest);
+            for mode in [Mode::RotSprite, Mode::Nearest] {
+                for force in [false, true] {
+                    let result = rotate_impl(&src, 4, 3, angle, mode, force).unwrap();
+                    assert_eq!(result.1, expected_size.0, "{angle} {mode:?} {force}");
+                    assert_eq!(result.2, expected_size.1, "{angle} {mode:?} {force}");
+                    assert_eq!(result, nearest, "{angle} {mode:?} {force}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn near_right_angle_uses_fast_unless_forced() {
+        let mut src: Vec<u32> = Vec::new();
+        for y in 0..3 {
+            for x in 0..4 {
+                src.push(pack(x * 60, y * 80, 128, 255));
+            }
+        }
+        let nearest = rotate(&src, 4, 3, 0.009, Mode::Nearest).0;
+        assert_eq!(rotate(&src, 4, 3, 0.009, Mode::RotSprite).0, nearest);
+        let forced = rotate_impl(&src, 4, 3, 0.009, Mode::RotSprite, true).unwrap().0;
+        assert_ne!(forced, nearest);
+        let outside = rotate(&src, 4, 3, 0.011, Mode::RotSprite).0;
+        let forced_outside = rotate_impl(&src, 4, 3, 0.011, Mode::RotSprite, true)
+            .unwrap()
+            .0;
+        assert_eq!(outside, forced_outside);
+        assert_ne!(outside, rotate(&src, 4, 3, 0.011, Mode::Nearest).0);
+    }
+
+    #[test]
+    fn rotation_is_deterministic() {
         let src = vec![SOLID; 8 * 5];
         let a = rotate(&src, 8, 5, 33.0, Mode::RotSprite);
         let b = rotate(&src, 8, 5, 33.0, Mode::RotSprite);
@@ -1206,11 +824,18 @@ mod tests {
 
     #[test]
     fn scale_axis_rounds_to_nearest_index() {
-        assert_eq!(scale_axis(1, 1), vec![0]);
-        assert_eq!(scale_axis(8, 1), vec![0]);
-        assert_eq!(scale_axis(8, 8), vec![0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(scale_axis(8, 3), vec![0, 4, 7]);
-        assert_eq!(scale_axis(8, 4), vec![0, 2, 5, 7]);
+        assert_eq!(scale_axis(1, 1).unwrap(), vec![0]);
+        assert_eq!(scale_axis(8, 1).unwrap(), vec![0]);
+        assert_eq!(scale_axis(8, 8).unwrap(), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(scale_axis(8, 3).unwrap(), vec![0, 4, 7]);
+        assert_eq!(scale_axis(8, 4).unwrap(), vec![0, 2, 5, 7]);
+    }
+
+    #[test]
+    fn allocation_failures_are_reported() {
+        assert!(try_neutral_vec(usize::MAX).is_err());
+        assert!(scale_axis(8, usize::MAX).is_err());
+        assert!(bytes_to_pixels(&[1, 2, 3, 4]).is_ok());
     }
 
     #[test]
@@ -1226,24 +851,6 @@ mod tests {
             out,
             vec![
                 NEUTRAL, NEUTRAL, NEUTRAL, NEUTRAL, red, green, NEUTRAL, yellow, yellow
-            ]
-        );
-    }
-
-    #[test]
-    fn cleanedge_2x2_at_45_matches_shader_port() {
-        // CleanEdge is not Aseprite, so this differs from the Nearest 3x3.
-        let red = pack(255, 0, 0, 255);
-        let green = pack(0, 255, 0, 255);
-        let blue = pack(0, 0, 255, 255);
-        let yellow = pack(255, 255, 0, 255);
-        let src = vec![red, green, blue, yellow];
-        let (out, ow, oh) = rotate(&src, 2, 2, 45.0, Mode::CleanEdge);
-        assert_eq!((ow, oh), (3, 3));
-        assert_eq!(
-            out,
-            vec![
-                NEUTRAL, NEUTRAL, NEUTRAL, NEUTRAL, red, NEUTRAL, NEUTRAL, NEUTRAL, NEUTRAL
             ]
         );
     }
@@ -1270,12 +877,21 @@ mod tests {
                 [(0, w as i64), (0, 0), (h as i64, 0), (h as i64, w as i64)],
             ),
         ];
-        let (q90, qw, qh) = quarter_turn_cw(&src, w, h);
-        let (q180, rw, rh) = quarter_turn_cw(&q90, qw, qh);
-        let (q270, ..) = quarter_turn_cw(&q180, rw, rh);
+        let quarter = |input: &[u32], iw: usize, ih: usize| {
+            let mut out = vec![NEUTRAL; iw * ih];
+            for y in 0..ih {
+                for x in 0..iw {
+                    out[x * ih + (ih - 1 - y)] = input[y * iw + x];
+                }
+            }
+            (out, ih, iw)
+        };
+        let (q90, qw, qh) = quarter(&src, w, h);
+        let (q180, rw, rh) = quarter(&q90, qw, qh);
+        let (q270, ..) = quarter(&q180, rw, rh);
         let expected = [src.clone(), q90, q180, q270];
         for (i, ((dw, dh), corners)) in cases.iter().enumerate() {
-            let out = parallelogram(&src, w, h, *dw, *dh, corners);
+            let out = parallelogram(&src, w, h, *dw, *dh, corners).unwrap();
             assert_eq!(out, expected[i], "case {i}");
         }
     }

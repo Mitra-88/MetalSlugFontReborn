@@ -4,25 +4,17 @@ import os
 import platform
 import struct
 import sys
-from math import cos, floor, hypot, isfinite, pi, sin, sqrt
+from math import cos, floor, fmod, hypot, isfinite, pi, sin
 from pathlib import Path
 
 from PIL import Image
 
 QUALITY_ROTSPRITE = "RotSprite"
 QUALITY_NEAREST = "Nearest"
-QUALITY_CLEANEDGE = "CleanEdge"
 
 NEUTRAL = 0
 SCALE2X_PASSES = 3
 SCALE2X_FACTOR = 1 << SCALE2X_PASSES
-CLEANEDGE_FACTOR = 4
-CLEANEDGE_LINE_WIDTH = 1.0
-
-# ponytail: RotSprite degrades to Nearest on huge inputs because an 8x pass on
-# a multi-megapixel image costs hundreds of MB and seconds even natively,
-# while real sprites are tiny. Raise this only with fresh profiler evidence.
-ROTSPRITE_MAX_PIXELS = 250_000
 
 
 def _to_flat(image):
@@ -86,348 +78,6 @@ def _scale2x_pass(flat, w, h):
             out[out_row2 + x * 2] = bl
             out[out_row2 + x * 2 + 1] = br
     return out, ow, h * 2
-
-
-# CleanEdge (torcado, MIT) ported from cleanEdge-shadertoy.glsl with
-# SLOPE and CLEANUP enabled, lineWidth 1.0, similarThreshold 0 and
-# highestColor white. It is not an Aseprite algorithm: Aseprite has no
-# equivalent, so no golden test covers it. Colours are (r, g, b, a) bytes.
-# With a zero threshold, "similar" is colour equality, or both transparent.
-
-
-def _ce_unpack(px):
-    return ((px >> 24) & 255, (px >> 16) & 255, (px >> 8) & 255, px & 255)
-
-
-def _ce_pack(colour):
-    return (colour[0] << 24) | (colour[1] << 16) | (colour[2] << 8) | colour[3]
-
-
-def _ce_similar(a, b):
-    return (a[3] == 0 and b[3] == 0) or a == b
-
-
-def _ce_similar3(a, b, c):
-    return _ce_similar(a, b) and _ce_similar(b, c)
-
-
-def _ce_similar4(a, b, c, d):
-    return _ce_similar(a, b) and _ce_similar(b, c) and _ce_similar(c, d)
-
-
-def _ce_cd(a, b):
-    r = (a[0] - b[0]) / 255.0
-    g = (a[1] - b[1]) / 255.0
-    b2 = (a[2] - b[2]) / 255.0
-    al = (a[3] - b[3]) / 255.0
-    return sqrt(r * r + g * g + b2 * b2 + al * al)
-
-
-def _ce_higher(a, b):
-    if _ce_similar(a, b):
-        return False
-    if a[3] == b[3]:
-        da = (255 - a[0]) ** 2 + (255 - a[1]) ** 2 + (255 - a[2]) ** 2
-        db = (255 - b[0]) ** 2 + (255 - b[1]) ** 2 + (255 - b[2]) ** 2
-        return da < db
-    return a[3] > b[3]
-
-
-def _ce_dist_to_line(test_pt, pt1, pt2, direction):
-    line_x = pt2[0] - pt1[0]
-    line_y = pt2[1] - pt1[1]
-    perp_x = line_y
-    perp_y = -line_x
-    length = sqrt(perp_x * perp_x + perp_y * perp_y)
-    sign = 1.0 if (perp_x * direction[0] + perp_y * direction[1]) > 0.0 else -1.0
-    to_x = pt1[0] - test_pt[0]
-    to_y = pt1[1] - test_pt[1]
-    return sign * ((perp_x / length) * to_x + (perp_y / length) * to_y)
-
-
-def _ce_add(base, offset, point_dir):
-    return (
-        base[0] + offset[0] * point_dir[0],
-        base[1] + offset[1] * point_dir[1],
-    )
-
-
-def _ce_slice_dist(
-    point,
-    main_dir,
-    point_dir,
-    ub,
-    u,
-    uf,
-    uff,
-    b,
-    c,
-    f,
-    ff,
-    db,
-    d,
-    df,
-    dff,
-    ddb,
-    dd,
-    ddf,
-):
-    line_width = max(0.45, min(1.142, CLEANEDGE_LINE_WIDTH))
-    point = (
-        main_dir[0] * (point[0] - 0.5) + 0.5,
-        main_dir[1] * (point[1] - 0.5) + 0.5,
-    )
-    dist_against = 4.0 * _ce_cd(f, d) + _ce_cd(uf, c) + _ce_cd(c, db) + _ce_cd(ff, df) + _ce_cd(df, dd)
-    dist_towards = 4.0 * _ce_cd(c, df) + _ce_cd(u, f) + _ce_cd(f, dff) + _ce_cd(b, d) + _ce_cd(d, ddf)
-    should_slice = dist_against < dist_towards or (
-        dist_against < dist_towards + 0.001 and not _ce_higher(c, f)
-    )
-    if _ce_similar4(f, d, b, u) and _ce_similar4(uf, df, db, ub) and not _ce_similar(c, f):
-        should_slice = False
-    if not should_slice:
-        return None
-
-    dist = 1.0
-    flip = False
-    center = (0.5, 0.5)
-
-    if _ce_similar3(f, d, db) and not _ce_similar3(f, d, b) and not _ce_similar(uf, db):
-        if _ce_similar(c, df) and _ce_higher(c, f):
-            pass
-        else:
-            if _ce_higher(c, f):
-                flip = True
-            if _ce_similar(u, f) and not _ce_similar(c, df) and not _ce_higher(c, u):
-                flip = True
-        if flip:
-            dist = line_width - _ce_dist_to_line(
-                point,
-                _ce_add(center, (1.5, -1.0), point_dir),
-                _ce_add(center, (-0.5, 0.0), point_dir),
-                (-point_dir[0], -point_dir[1]),
-            )
-        else:
-            dist = _ce_dist_to_line(
-                point,
-                _ce_add(center, (1.5, 0.0), point_dir),
-                _ce_add(center, (-0.5, 1.0), point_dir),
-                point_dir,
-            )
-        if not flip and _ce_similar(c, uf) and not (
-            _ce_similar3(c, uf, uff) and not _ce_similar3(c, uf, ff) and not _ce_similar(d, uff)
-        ):
-            dist2 = _ce_dist_to_line(
-                point,
-                _ce_add(center, (2.0, -1.0), point_dir),
-                _ce_add(center, (0.0, 1.0), point_dir),
-                point_dir,
-            )
-            dist = min(dist, dist2)
-        dist -= line_width / 2.0
-        return (f if _ce_cd(c, f) <= _ce_cd(c, d) else d) if dist <= 0.0 else None
-
-    if _ce_similar3(uf, f, d) and not _ce_similar3(u, f, d) and not _ce_similar(uf, db):
-        if _ce_similar(c, df) and _ce_higher(c, d):
-            pass
-        else:
-            if _ce_higher(c, d):
-                flip = True
-            if _ce_similar(b, d) and not _ce_similar(c, df) and not _ce_higher(c, d):
-                flip = True
-        if flip:
-            dist = line_width - _ce_dist_to_line(
-                point,
-                _ce_add(center, (0.0, -0.5), point_dir),
-                _ce_add(center, (-1.0, 1.5), point_dir),
-                (-point_dir[0], -point_dir[1]),
-            )
-        else:
-            dist = _ce_dist_to_line(
-                point,
-                _ce_add(center, (1.0, -0.5), point_dir),
-                _ce_add(center, (0.0, 1.5), point_dir),
-                point_dir,
-            )
-        if not flip and _ce_similar(c, db) and not (
-            _ce_similar3(c, db, ddb) and not _ce_similar3(c, db, dd) and not _ce_similar(f, ddb)
-        ):
-            dist2 = _ce_dist_to_line(
-                point,
-                _ce_add(center, (1.0, 0.0), point_dir),
-                _ce_add(center, (-1.0, 2.0), point_dir),
-                point_dir,
-            )
-            dist = min(dist, dist2)
-        dist -= line_width / 2.0
-        return (f if _ce_cd(c, f) <= _ce_cd(c, d) else d) if dist <= 0.0 else None
-
-    if _ce_similar(f, d):
-        if _ce_similar(c, df) and _ce_higher(c, f):
-            if not _ce_similar(c, dd) and not _ce_similar(c, ff):
-                flip = True
-        else:
-            if _ce_higher(c, f):
-                flip = True
-            if not _ce_similar(c, b) and _ce_similar4(b, f, d, u):
-                flip = True
-        if (
-            (_ce_similar(f, db) and _ce_similar3(u, f, df))
-            or (_ce_similar(uf, d) and _ce_similar3(b, d, df))
-        ) and not _ce_similar(c, df):
-            flip = True
-        if flip:
-            dist = line_width - _ce_dist_to_line(
-                point,
-                _ce_add(center, (1.0, -1.0), point_dir),
-                _ce_add(center, (-1.0, 1.0), point_dir),
-                (-point_dir[0], -point_dir[1]),
-            )
-        else:
-            dist = _ce_dist_to_line(
-                point,
-                _ce_add(center, (1.0, 0.0), point_dir),
-                _ce_add(center, (0.0, 1.0), point_dir),
-                point_dir,
-            )
-        if not flip and _ce_similar3(c, uf, uff) and not _ce_similar3(c, uf, ff) and not _ce_similar(d, uff):
-            dist2 = _ce_dist_to_line(
-                point,
-                _ce_add(center, (1.5, 0.0), point_dir),
-                _ce_add(center, (-0.5, 1.0), point_dir),
-                point_dir,
-            )
-            dist = max(dist, dist2)
-        if not flip and _ce_similar3(ddb, db, c) and not _ce_similar3(dd, db, c) and not _ce_similar(ddb, f):
-            dist2 = _ce_dist_to_line(
-                point,
-                _ce_add(center, (1.0, -0.5), point_dir),
-                _ce_add(center, (0.0, 1.5), point_dir),
-                point_dir,
-            )
-            dist = max(dist, dist2)
-        dist -= line_width / 2.0
-        return (f if _ce_cd(c, f) <= _ce_cd(c, d) else d) if dist <= 0.0 else None
-
-    if _ce_similar3(ff, df, d) and not _ce_similar3(ff, df, c) and not _ce_similar(uff, d):
-        if _ce_similar(f, dff) and _ce_higher(f, ff):
-            pass
-        else:
-            if _ce_higher(f, ff):
-                flip = True
-            if _ce_similar(uf, ff) and not _ce_similar(f, dff) and not _ce_higher(f, uf):
-                flip = True
-        if flip:
-            dist = line_width - _ce_dist_to_line(
-                point,
-                _ce_add(center, (2.5, -1.0), point_dir),
-                _ce_add(center, (0.5, 0.0), point_dir),
-                (-point_dir[0], -point_dir[1]),
-            )
-        else:
-            dist = _ce_dist_to_line(
-                point,
-                _ce_add(center, (2.5, 0.0), point_dir),
-                _ce_add(center, (0.5, 1.0), point_dir),
-                point_dir,
-            )
-        dist -= line_width / 2.0
-        return (ff if _ce_cd(f, ff) <= _ce_cd(f, df) else df) if dist <= 0.0 else None
-
-    if _ce_similar3(f, df, dd) and not _ce_similar3(c, df, dd) and not _ce_similar(f, ddb):
-        if _ce_similar(d, ddf) and _ce_higher(d, dd):
-            pass
-        else:
-            if _ce_higher(d, dd):
-                flip = True
-            if _ce_similar(db, dd) and not _ce_similar(d, ddf) and not _ce_higher(d, dd):
-                flip = True
-        if flip:
-            dist = line_width - _ce_dist_to_line(
-                point,
-                _ce_add(center, (0.0, 0.5), point_dir),
-                _ce_add(center, (-1.0, 2.5), point_dir),
-                (-point_dir[0], -point_dir[1]),
-            )
-        else:
-            dist = _ce_dist_to_line(
-                point,
-                _ce_add(center, (1.0, 0.5), point_dir),
-                _ce_add(center, (0.0, 2.5), point_dir),
-                point_dir,
-            )
-        dist -= line_width / 2.0
-        return (df if _ce_cd(d, df) <= _ce_cd(d, dd) else dd) if dist <= 0.0 else None
-
-    return None
-
-
-def _clean_edge_upscale(flat, w, h, factor=CLEANEDGE_FACTOR):
-    # The shader is a magnification filter: each input pixel becomes
-    # factor x factor output pixels, each with its own local position
-    # ((sub + 0.5) / factor) and quadrant. Neighbours are input texels.
-    ow = w * factor
-    oh = h * factor
-    out = [NEUTRAL] * (ow * oh)
-    for oy in range(oh):
-        iy = oy // factor
-        ly = ((factor - 1 - (oy % factor)) + 0.5) / factor
-        for ox in range(ow):
-            ix = ox // factor
-            lx = ((ox % factor) + 0.5) / factor
-            point = (lx, ly)
-            point_dir = (
-                1.0 if lx >= 0.5 else -1.0,
-                1.0 if ly >= 0.5 else -1.0,
-            )
-
-            def sample(dx, dy, ix=ix, iy=iy, point_dir=point_dir):
-                sx = min(max(ix + dx * int(point_dir[0]), 0), w - 1)
-                sy = min(max(iy - dy * int(point_dir[1]), 0), h - 1)
-                return _ce_unpack(flat[sy * w + sx])
-
-            uub = sample(-1, -2)
-            uu = sample(0, -2)
-            uuf = sample(1, -2)
-            ubb = sample(-2, -2)
-            ub = sample(-1, -1)
-            u = sample(0, -1)
-            uf = sample(1, -1)
-            uff = sample(2, -1)
-            bb = sample(-2, 0)
-            b = sample(-1, 0)
-            c = sample(0, 0)
-            f = sample(1, 0)
-            ff = sample(2, 0)
-            dbb = sample(-2, 1)
-            db = sample(-1, 1)
-            d = sample(0, 1)
-            df = sample(1, 1)
-            dff = sample(2, 1)
-            ddb = sample(-1, 2)
-            dd = sample(0, 2)
-            ddf = sample(1, 2)
-
-            colour = c
-            c_col = _ce_slice_dist(
-                point, (1.0, 1.0), point_dir,
-                ub, u, uf, uff, b, c, f, ff, db, d, df, dff, ddb, dd, ddf,
-            )
-            if c_col is not None:
-                colour = c_col
-            b_col = _ce_slice_dist(
-                point, (-1.0, 1.0), point_dir,
-                uf, u, ub, ubb, f, c, b, bb, df, d, db, dbb, ddf, dd, ddb,
-            )
-            if b_col is not None:
-                colour = b_col
-            u_col = _ce_slice_dist(
-                point, (1.0, -1.0), point_dir,
-                db, d, df, dff, b, c, f, ff, ub, u, uf, uff, uub, uu, uuf,
-            )
-            if u_col is not None:
-                colour = u_col
-            out[oy * ow + ox] = _ce_pack(colour)
-    return out, ow, oh
 
 
 def _f32(value):
@@ -809,18 +459,17 @@ def _rotate_rotsprite(flat, w, h, out_w, out_h, corners):
     )
 
 
-def _rotate_cleanedge(flat, w, h, out_w, out_h, corners):
-    flat, w, h = _clean_edge_upscale(flat, w, h)
-    return _to_image(
-        _rotate_upscaled(flat, w, h, CLEANEDGE_FACTOR, out_w, out_h, corners),
-        out_w,
-        out_h,
-    )
+def _wrap_angle(angle):
+    angle %= 360.0
+    return angle - 360.0 if angle > 180.0 else angle
+
+
+def _near_right_angle(angle):
+    remainder = fmod(abs(angle), 90.0)
+    return remainder < 0.01 or abs(remainder - 90.0) < 0.01
 
 
 def _rotate_generic(image, angle, quality):
-    if angle > 180.0:
-        angle -= 360.0
     flat, w, h = _to_flat(image)
     out_w, out_h, corners = _rotation_geometry(w, h, angle)
     if out_w <= 0 or out_h <= 0:
@@ -828,18 +477,19 @@ def _rotate_generic(image, angle, quality):
 
     if quality == QUALITY_NEAREST:
         return _rotate_nearest(flat, w, h, out_w, out_h, corners)
-    if quality == QUALITY_CLEANEDGE:
-        return _rotate_cleanedge(flat, w, h, out_w, out_h, corners)
-    return _rotate_rotsprite(flat, w, h, out_w, out_h, corners)
+    try:
+        return _rotate_rotsprite(flat, w, h, out_w, out_h, corners)
+    except MemoryError:
+        return _rotate_nearest(flat, w, h, out_w, out_h, corners)
 
 
-def _rotate_pure_python(image, angle, quality):
+def _rotate_pure_python(image, angle, quality, force_rotsprite=False):
     image = image.convert("RGBA")
-    angle = angle % 360
     if not isfinite(angle):
         raise ValueError("rotation angle must be a finite number")
-    if angle == 0:
-        return image.copy()
+    angle = _wrap_angle(angle)
+    if not force_rotsprite and _near_right_angle(angle):
+        quality = QUALITY_NEAREST
     return _rotate_generic(image, angle, quality)
 
 
@@ -882,6 +532,7 @@ def _load_native():
                     ctypes.c_uint32,
                     ctypes.c_double,
                     ctypes.c_uint32,
+                    ctypes.c_uint32,
                     ctypes.POINTER(ctypes.c_ubyte),
                     ctypes.c_size_t,
                     ctypes.POINTER(ctypes.c_size_t),
@@ -896,7 +547,7 @@ def _load_native():
     return _NATIVE_LIB
 
 
-def _rotate_native(image, angle, quality):
+def _rotate_native(image, angle, quality, force_rotsprite=False):
     lib = _load_native()
     if lib is None:
         return None
@@ -908,7 +559,7 @@ def _rotate_native(image, angle, quality):
     out_len = ctypes.c_size_t()
     out_w = ctypes.c_uint32()
     out_h = ctypes.c_uint32()
-    mode = {QUALITY_ROTSPRITE: 0, QUALITY_NEAREST: 1, QUALITY_CLEANEDGE: 2}[quality]
+    mode = {QUALITY_ROTSPRITE: 0, QUALITY_NEAREST: 1}[quality]
     rc = lib.msfr_rotate(
         src,
         len(src),
@@ -916,6 +567,7 @@ def _rotate_native(image, angle, quality):
         height,
         float(angle),
         mode,
+        1 if force_rotsprite else 0,
         out,
         cap,
         ctypes.byref(out_len),
@@ -923,31 +575,21 @@ def _rotate_native(image, angle, quality):
         ctypes.byref(out_h),
     )
     if rc != 0:
-        return _rotate_pure_python(image, angle, quality)
+        return _rotate_pure_python(image, angle, quality, force_rotsprite)
     return Image.frombytes(
         "RGBA", (out_w.value, out_h.value), ctypes.string_at(out, out_len.value)
     )
 
 
-def rotate(image, angle, quality=QUALITY_ROTSPRITE):
-    if quality not in (QUALITY_ROTSPRITE, QUALITY_NEAREST, QUALITY_CLEANEDGE):
+def rotate(image, angle, quality=QUALITY_ROTSPRITE, force_rotsprite=False):
+    if quality not in (QUALITY_ROTSPRITE, QUALITY_NEAREST):
         raise ValueError(f"unknown rotation quality: {quality!r}")
-    image = image.convert("RGBA")
-    angle = angle % 360
     if not isfinite(angle):
         raise ValueError("rotation angle must be a finite number")
-    if angle == 0:
-        return image.copy()
-    if angle % 90 == 0:
-        out = image
-        for _ in range(int(angle // 90)):
-            out = out.transpose(Image.Transpose.ROTATE_270)
-        return out
-
-    area = image.width * image.height
-    if quality in (QUALITY_ROTSPRITE, QUALITY_CLEANEDGE) and area > ROTSPRITE_MAX_PIXELS:
+    image = image.convert("RGBA")
+    angle = _wrap_angle(angle)
+    if not force_rotsprite and _near_right_angle(angle):
         quality = QUALITY_NEAREST
-
     if _load_native() is not None:
-        return _rotate_native(image, angle, quality)
-    return _rotate_pure_python(image, angle, quality)
+        return _rotate_native(image, angle, quality, force_rotsprite)
+    return _rotate_pure_python(image, angle, quality, force_rotsprite)

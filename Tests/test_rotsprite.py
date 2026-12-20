@@ -5,9 +5,9 @@ import pytest
 from PIL import Image
 
 import rotsprite as rs
-from rotsprite import QUALITY_CLEANEDGE, QUALITY_NEAREST, QUALITY_ROTSPRITE, rotate
+from rotsprite import QUALITY_NEAREST, QUALITY_ROTSPRITE, rotate
 
-ALL_QUALITIES = (QUALITY_ROTSPRITE, QUALITY_NEAREST, QUALITY_CLEANEDGE)
+ALL_QUALITIES = (QUALITY_ROTSPRITE, QUALITY_NEAREST)
 TRANSPARENT = (0, 0, 0, 0)
 GOLDEN_DIR = Path(__file__).parent / "golden"
 
@@ -48,25 +48,38 @@ def _use_pure_python(monkeypatch):
     monkeypatch.setattr(rs, "_NATIVE_RESOLVED", True)
 
 
-def test_zero_angle_is_identity_for_all_qualities():
+def test_exact_quarter_turns_use_aseprite_padded_canvas():
     image = _gradient_sprite()
-    for quality in ALL_QUALITIES:
-        out = rotate(image, 0, quality)
-        assert out.size == image.size
-        assert _pixels(out) == _pixels(image)
-
-
-def test_90_degree_multiples_are_exact_transposes():
-    image = _gradient_sprite()
-    expected = {
-        90: image.transpose(Image.Transpose.ROTATE_270),
-        180: image.transpose(Image.Transpose.ROTATE_180),
-        270: image.transpose(Image.Transpose.ROTATE_90),
-    }
-    for angle, reference in expected.items():
+    expected_sizes = {0: (5, 4), 90: (4, 5), 180: (5, 4), 270: (4, 5)}
+    for angle, size in expected_sizes.items():
+        nearest = _pixels(rotate(image, angle, QUALITY_NEAREST))
         for quality in ALL_QUALITIES:
-            out = rotate(image, angle, quality)
-            assert _pixels(out) == _pixels(reference), (angle, quality)
+            for force in (False, True):
+                out = rotate(image, angle, quality, force_rotsprite=force)
+                assert out.size == size, (angle, quality, force)
+                assert _pixels(out) == nearest, (angle, quality, force)
+    for angle, padded in ((0, (4, 0)), (0, (0, 3)), (90, (3, 0)), (90, (0, 4))):
+        out = rotate(image, angle, QUALITY_NEAREST)
+        assert out.getpixel(padded) == TRANSPARENT, (angle, padded)
+
+
+def test_near_right_angle_uses_fast_unless_force_rotsprite():
+    image = _gradient_sprite()
+    nearest = _pixels(rotate(image, 0.009, QUALITY_NEAREST))
+    assert _pixels(rotate(image, 0.009, QUALITY_ROTSPRITE)) == nearest
+    assert _pixels(rotate(image, 0.009, QUALITY_ROTSPRITE, force_rotsprite=True)) != nearest
+    outside = _pixels(rotate(image, 0.011, QUALITY_ROTSPRITE))
+    assert outside == _pixels(
+        rotate(image, 0.011, QUALITY_ROTSPRITE, force_rotsprite=True)
+    )
+    assert outside != _pixels(rotate(image, 0.011, QUALITY_NEAREST))
+    glyph = _glyph_sprite()
+    near90 = _pixels(rotate(glyph, 89.995, QUALITY_NEAREST))
+    assert _pixels(rotate(glyph, 89.995, QUALITY_ROTSPRITE)) == near90
+    assert (
+        _pixels(rotate(glyph, 89.995, QUALITY_ROTSPRITE, force_rotsprite=True))
+        != near90
+    )
 
 
 def test_rotation_never_introduces_new_colors():
@@ -107,8 +120,11 @@ def test_clockwise_rotation_moves_top_left_to_top_right():
         for x in range(out.width)
         if out.getpixel((x, y))[3] == 255
     ]
-    assert all(x == out.width - 1 for x, _y in red)
     assert red
+    assert all(x == out.width - 2 for x, _y in red)
+    assert all(y == 0 for _x, y in red)
+    assert all(out.getpixel((out.width - 1, y)) == TRANSPARENT for y in range(out.height - 1))
+    assert out.getpixel((0, out.height - 1)) == TRANSPARENT
 
 
 def test_qualities_agree_on_canvas_size():
@@ -116,8 +132,7 @@ def test_qualities_agree_on_canvas_size():
     for angle in (20, 55, 150):
         high = rotate(image, angle, QUALITY_ROTSPRITE)
         nearest = rotate(image, angle, QUALITY_NEAREST)
-        clean = rotate(image, angle, QUALITY_CLEANEDGE)
-        assert high.size == nearest.size == clean.size
+        assert high.size == nearest.size
 
 
 def test_quality_is_deterministic():
@@ -127,9 +142,11 @@ def test_quality_is_deterministic():
     assert _pixels(first) == _pixels(second)
 
 
-def test_unknown_quality_raises():
+@pytest.mark.parametrize("quality", ["bilinear", "CleanEdge"])
+def test_unknown_quality_raises(quality):
+    assert not hasattr(rs, "QUALITY_CLEANEDGE")
     with pytest.raises(ValueError, match="quality"):
-        rotate(_gradient_sprite(), 45, "bilinear")
+        rotate(_gradient_sprite(), 45, quality)
 
 
 def test_transparent_input_stays_transparent():
@@ -139,25 +156,40 @@ def test_transparent_input_stays_transparent():
         assert set(out.get_flattened_data()) == {TRANSPARENT}
 
 
-def test_oversized_input_degrades_to_nearest(monkeypatch):
+def test_rotsprite_memory_failure_falls_back_to_nearest(monkeypatch):
+    _use_pure_python(monkeypatch)
     image = _gradient_sprite()
-    monkeypatch.setattr(rs, "ROTSPRITE_MAX_PIXELS", 10)
-    degraded = rotate(image, 30, QUALITY_ROTSPRITE)
-    clean_degraded = rotate(image, 30, QUALITY_CLEANEDGE)
-    monkeypatch.setattr(rs, "ROTSPRITE_MAX_PIXELS", 10**9)
-    assert _pixels(degraded) == _pixels(rotate(image, 30, QUALITY_NEAREST))
-    assert _pixels(clean_degraded) == _pixels(rotate(image, 30, QUALITY_NEAREST))
+    nearest = _pixels(rotate(image, 30, QUALITY_NEAREST))
+
+    def fail_scale2x(*_args):
+        raise MemoryError
+
+    monkeypatch.setattr(rs, "_scale2x_pass", fail_scale2x)
+    assert _pixels(rotate(image, 30, QUALITY_ROTSPRITE)) == nearest
 
 
-def test_float_ninety_multiples_are_exact_transposes():
-    image = _gradient_sprite()
-    for angle in (90.0, 180.0, 270.0):
-        out = rotate(image, angle, QUALITY_ROTSPRITE)
-        reference = (
-            image.transpose(Image.Transpose.ROTATE_270)
-            if angle == 90.0
-            else rotate(image, int(angle), QUALITY_ROTSPRITE)
+def test_large_input_is_not_pixel_capped(monkeypatch):
+    _use_pure_python(monkeypatch)
+    image = Image.new("RGBA", (501, 500), (10, 20, 30, 255))
+    called = {}
+
+    def fake_rotsprite(flat, w, h, out_w, out_h, corners):
+        called["size"] = (w, h)
+        return rs._to_image(
+            rs._parallelogram(flat, w, h, out_w, out_h, corners), out_w, out_h
         )
+
+    monkeypatch.setattr(rs, "_rotate_rotsprite", fake_rotsprite)
+    out = rotate(image, 30, QUALITY_ROTSPRITE)
+    assert called["size"] == (501, 500)
+    assert out.size == rs._rotation_geometry(501, 500, 30)[:2]
+
+
+def test_float_quarter_turns_match_integer_degrees():
+    image = _gradient_sprite()
+    for angle in (0.0, 90.0, 180.0, 270.0):
+        out = rotate(image, angle, QUALITY_ROTSPRITE)
+        reference = rotate(image, int(angle), QUALITY_ROTSPRITE)
         assert out.size == reference.size
         assert list(out.get_flattened_data()) == list(reference.get_flattened_data())
 
@@ -236,23 +268,6 @@ def test_parallelogram_2x2_at_45_matches_aseprite_scanlines():
         TRANSPARENT, (255, 255, 0, 255), (255, 255, 0, 255),
     ]
     out = rotate(image, 45, QUALITY_NEAREST)
-    assert out.size == (3, 3)
-    assert _pixels(out) == expected
-
-
-def test_cleanedge_2x2_at_45_matches_shader_port():
-    # CleanEdge is not Aseprite, so this differs from the Nearest 3x3.
-    image = Image.new("RGBA", (2, 2))
-    image.putpixel((0, 0), (255, 0, 0, 255))
-    image.putpixel((1, 0), (0, 255, 0, 255))
-    image.putpixel((0, 1), (0, 0, 255, 255))
-    image.putpixel((1, 1), (255, 255, 0, 255))
-    expected = [
-        TRANSPARENT, TRANSPARENT, TRANSPARENT,
-        TRANSPARENT, (255, 0, 0, 255), TRANSPARENT,
-        TRANSPARENT, TRANSPARENT, TRANSPARENT,
-    ]
-    out = rotate(image, 45, QUALITY_CLEANEDGE)
     assert out.size == (3, 3)
     assert _pixels(out) == expected
 
@@ -370,6 +385,23 @@ def test_native_matches_pure_at_a_float_angle(monkeypatch):
         assert rs._load_native() is not None
         assert native.size == pure.size, quality
         assert native.tobytes() == pure.tobytes(), quality
+
+
+def test_native_matches_pure_for_near_angles_and_force(monkeypatch):
+    if rs._load_native() is None:
+        pytest.skip("native rotsprite library not built")
+    source = _gradient_sprite()
+    for angle in (0.0, 90.0, 0.009, 89.995, 180.005):
+        for force in (False, True):
+            for quality in ALL_QUALITIES:
+                native = rs.rotate(source, angle, quality, force_rotsprite=force)
+                _use_pure_python(monkeypatch)
+                pure = rs.rotate(source, angle, quality, force_rotsprite=force)
+                monkeypatch.setattr(rs, "_NATIVE_RESOLVED", False)
+                monkeypatch.setattr(rs, "_NATIVE_LIB", None)
+                assert rs._load_native() is not None
+                assert native.size == pure.size, (angle, force, quality)
+                assert native.tobytes() == pure.tobytes(), (angle, force, quality)
 
 
 def test_platform_trig_loader_is_available():
