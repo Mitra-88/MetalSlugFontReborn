@@ -1,3 +1,4 @@
+import os
 import platform
 from pathlib import Path
 
@@ -5,11 +6,20 @@ import pytest
 from PIL import Image
 
 import rotsprite as rs
-from rotsprite import QUALITY_NEAREST, QUALITY_ROTSPRITE, rotate
+from rotsprite import QUALITY_NEAREST, QUALITY_ROTSPRITE, rotate, rotated_size
 
 ALL_QUALITIES = (QUALITY_ROTSPRITE, QUALITY_NEAREST)
 TRANSPARENT = (0, 0, 0, 0)
 GOLDEN_DIR = Path(__file__).parent / "golden"
+
+
+def _require_native():
+    lib = rs._load_native()
+    if lib is None:
+        if os.environ.get("MSFR_REQUIRE_NATIVE") == "1":
+            pytest.fail("native rotsprite library is required but was not loaded")
+        pytest.skip("native rotsprite library not built")
+    return lib
 
 
 def _gradient_sprite():
@@ -344,8 +354,7 @@ def test_scale2x_each_output_pixel():
 
 
 def test_native_matches_pure(monkeypatch):
-    if rs._load_native() is None:
-        pytest.skip("native rotsprite library not built")
+    _require_native()
     image = _gradient_sprite()
     for quality in ALL_QUALITIES:
         native = rs.rotate(image, 30, quality)
@@ -356,8 +365,7 @@ def test_native_matches_pure(monkeypatch):
 
 
 def test_native_matches_pure_across_quadrants(monkeypatch):
-    if rs._load_native() is None:
-        pytest.skip("native rotsprite library not built")
+    _require_native()
     image = _gradient_sprite()
     for source in (image, _glyph_sprite()):
         for angle in (15, 30, 33, 77, 118.5, 150, 205, 225, 270, 300, 359.75):
@@ -373,8 +381,7 @@ def test_native_matches_pure_across_quadrants(monkeypatch):
 
 
 def test_native_matches_pure_at_a_float_angle(monkeypatch):
-    if rs._load_native() is None:
-        pytest.skip("native rotsprite library not built")
+    _require_native()
     source = _dense_sprite()
     for quality in ALL_QUALITIES:
         native = rs.rotate(source, 28.44369954375634, quality)
@@ -388,8 +395,7 @@ def test_native_matches_pure_at_a_float_angle(monkeypatch):
 
 
 def test_native_matches_pure_for_near_angles_and_force(monkeypatch):
-    if rs._load_native() is None:
-        pytest.skip("native rotsprite library not built")
+    _require_native()
     source = _gradient_sprite()
     for angle in (0.0, 90.0, 0.009, 89.995, 180.005):
         for force in (False, True):
@@ -402,6 +408,35 @@ def test_native_matches_pure_for_near_angles_and_force(monkeypatch):
                 assert rs._load_native() is not None
                 assert native.size == pure.size, (angle, force, quality)
                 assert native.tobytes() == pure.tobytes(), (angle, force, quality)
+
+
+def test_native_ffi_rejects_too_small_output_buffer():
+    import ctypes
+
+    lib = _require_native()
+    image = _gradient_sprite()
+    src = image.tobytes()
+    out = (ctypes.c_ubyte * 4)()
+    out_len = ctypes.c_size_t(77)
+    out_w = ctypes.c_uint32(11)
+    out_h = ctypes.c_uint32(12)
+    rc = lib.msfr_rotate(
+        src,
+        len(src),
+        image.width,
+        image.height,
+        30.0,
+        0,
+        0,
+        out,
+        len(out),
+        ctypes.byref(out_len),
+        ctypes.byref(out_w),
+        ctypes.byref(out_h),
+    )
+    assert rc == 2
+    assert (out_len.value, out_w.value, out_h.value) == (77, 11, 12)
+    assert bytes(out) == bytes(4)
 
 
 def test_platform_trig_loader_is_available():
@@ -417,12 +452,37 @@ def _golden_source(name):
     return sources[name]()
 
 
+def test_rotated_size_matches_rotate_output():
+    for width, height in ((1, 1), (9, 6), (34, 32)):
+        image = Image.new("RGBA", (width, height))
+        for angle in (1, 17, 45, 89, -17, 135, 179):
+            assert rotated_size(width, height, angle) == rotate(image, angle).size
+
+
+def test_golden_manifest_matches_fixtures():
+    import hashlib
+    import json
+
+    manifest_path = GOLDEN_DIR / "manifest.json"
+    assert manifest_path.is_file(), "Tests/golden/manifest.json is missing"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entries = {entry["file"]: entry for entry in manifest["files"]}
+    actual = {path.name for path in GOLDEN_DIR.glob("*.png")}
+    assert set(entries) == actual
+    for name, entry in entries.items():
+        path = GOLDEN_DIR / name
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == entry["sha256"]
+        with Image.open(path) as image:
+            assert image.size == (entry["width"], entry["height"])
+        assert isinstance(entry.get("provenance"), str) and entry["provenance"]
+
+
 def test_aseprite_golden_images():
     if not GOLDEN_DIR.exists():
-        pytest.skip("Tests/golden is empty")
+        pytest.fail("Tests/golden directory is missing")
     paths = sorted(GOLDEN_DIR.glob("*.png"))
     if not paths:
-        pytest.skip("Tests/golden is empty")
+        pytest.fail("Tests/golden contains no PNG fixtures")
     qualities = {"rotsprite": QUALITY_ROTSPRITE, "nearest": QUALITY_NEAREST}
     for path in paths:
         # The dense78x123 float-angle golden was produced with MSVC cosf/sinf.

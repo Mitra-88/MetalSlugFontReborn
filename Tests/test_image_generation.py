@@ -239,3 +239,87 @@ def test_png_compression_levels_produce_valid_output(tmp_path, font_paths):
         )
         with Image.open(out_path) as saved:
             assert (saved.width, saved.height) == (width, height)
+
+
+def test_generate_image_passes_compression_level_to_save(tmp_path, font_paths, monkeypatch):
+    calls = []
+    original_save = Image.Image.save
+
+    def spy_save(self, fp, format=None, **params):
+        calls.append((str(fp), format, dict(params)))
+        return original_save(self, fp, format, **params)
+
+    monkeypatch.setattr(Image.Image, "save", spy_save)
+    out_path, _width, _height = generate_image(
+        "Hi!", "compressed.png", font_paths, tmp_path, compress_level=3
+    )
+    assert calls
+    assert calls[0][0].endswith("compressed.part.png")
+    assert calls[0][2]["compress_level"] == 3
+    assert Path(out_path).is_file()
+
+
+def test_generate_image_removes_part_file_when_replace_fails(tmp_path, font_paths, monkeypatch):
+    target = tmp_path / "out.png"
+    target.write_bytes(b"original")
+    monkeypatch.setattr(
+        image_generation,
+        "replace",
+        lambda *_args: (_ for _ in ()).throw(OSError("replace failed")),
+    )
+    with pytest.raises(OSError, match="replace failed"):
+        generate_image("Hi!", "out.png", font_paths, tmp_path, compress_level=0)
+    assert target.read_bytes() == b"original"
+    assert not list(tmp_path.glob("*.part*"))
+
+
+def test_generate_image_scales_with_nearest_neighbor(tmp_path, monkeypatch):
+    letters = tmp_path / "Letters" / "Lower-Case"
+    letters.mkdir(parents=True)
+    (tmp_path / "Numbers").mkdir()
+    (tmp_path / "Symbols").mkdir()
+    sprite = Image.new("RGBA", (2, 1))
+    sprite.putpixel((0, 0), (255, 0, 0, 255))
+    sprite.putpixel((1, 0), (0, 0, 255, 255))
+    sprite.save(letters / "a.png")
+    image_generation._CHAR_IMAGE_CACHE.clear()
+    image_generation._CHAR_PATH_CACHE.clear()
+    font_paths = {
+        "letters": tmp_path / "Letters",
+        "numbers": tmp_path / "Numbers",
+        "symbols": tmp_path / "Symbols",
+    }
+    image, width, height = generate_image(
+        "a", "scaled.png", font_paths, None, return_image=True, scale=2
+    )
+    assert (width, height) == (4, 2)
+    for x, y in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        assert image.getpixel((x, y)) == (255, 0, 0, 255)
+    for x, y in ((2, 0), (3, 0), (2, 1), (3, 1)):
+        assert image.getpixel((x, y)) == (0, 0, 255, 255)
+
+
+def test_generate_image_semi_transparent_sprite_matches_public_paste(tmp_path):
+    letters = tmp_path / "Letters" / "Lower-Case"
+    letters.mkdir(parents=True)
+    (tmp_path / "Numbers").mkdir()
+    (tmp_path / "Symbols").mkdir()
+    sprite = Image.new("RGBA", (1, 1), (200, 100, 50, 128))
+    sprite.save(letters / "a.png")
+    image_generation._CHAR_IMAGE_CACHE.clear()
+    image_generation._CHAR_PATH_CACHE.clear()
+    font_paths = {
+        "letters": tmp_path / "Letters",
+        "numbers": tmp_path / "Numbers",
+        "symbols": tmp_path / "Symbols",
+    }
+    image, _width, _height = generate_image(
+        "a", "paste.png", font_paths, None, return_image=True
+    )
+    expected = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+    expected.paste(sprite, (0, 0), sprite)
+    assert image.tobytes() == expected.tobytes()
+
+
+def test_split_into_lines_normalizes_carriage_returns():
+    assert split_into_lines("a\r\nb\rc") == ["a", "b", "c"]

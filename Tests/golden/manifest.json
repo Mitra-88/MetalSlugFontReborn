@@ -1,0 +1,159 @@
+{
+  "source": "Aseprite-derived legacy fixtures; generator version and harness unverified",
+  "files": [
+    {
+      "file": "dense78x123_28.44369954375634_nearest.png",
+      "sha256": "e9840e980609d4ce36923ac66bdaf2a97d38850e80151b80c9cd329dc54ace23",
+      "width": 128,
+      "height": 146,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "dense78x123_28.44369954375634_rotsprite.png",
+      "sha256": "1ce2dc7a09c9abde9d1dde7ac8745ddf0651e46f3d15540ac29621f0b0cfcb18",
+      "width": 128,
+      "height": 146,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "glyph_1_nearest.png",
+      "sha256": "5e0cfc1fb96d2ccd66546f4ca76f5acfacb8a7803df87483f906312431b7c4da",
+      "width": 10,
+      "height": 7,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "glyph_1_rotsprite.png",
+      "sha256": "bb3aeb833bf86bb49baabcbd23507fd751ce7f6d37c6ee07ec99927898f7ea2d",
+      "width": 10,
+      "height": 7,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "glyph_205_nearest.png",
+      "sha256": "a0a6df74166bf6bcd7e43933cd7177270e942855819a25b2e354183874117aab",
+      "width": 11,
+      "height": 10,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "glyph_205_rotsprite.png",
+      "sha256": "51331afbaac570267db92be9417756c915a135e1e1b8772754a238990d94c2c0",
+      "width": 11,
+      "height": 10,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "glyph_359_nearest.png",
+      "sha256": "197ae30e6ec0ea9f91ef505025e342a24936d4be6da7c570ac299bc90091aa31",
+      "width": 10,
+      "height": 7,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "glyph_359_rotsprite.png",
+      "sha256": "07e71d65b3b116b813a3c1975c97232754d7bcb066ea8fe198c8f8035153a988",
+      "width": 10,
+      "height": 7,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "glyph_45_nearest.png",
+      "sha256": "86aa113315784bd6763286f9009d27d86775d9a9855ab36d3c8c85d2125ce4cf",
+      "width": 11,
+      "height": 11,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "glyph_45_rotsprite.png",
+      "sha256": "7c024f7a7cd07e73ee6209faf778477fbe9216730552e4f0e8e9710a8a1d1535",
+      "width": 11,
+      "height": 11,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "glyph_4_nearest.png",
+      "sha256": "5e0cfc1fb96d2ccd66546f4ca76f5acfacb8a7803df87483f906312431b7c4da",
+      "width": 10,
+      "height": 7,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "glyph_4_rotsprite.png",
+      "sha256": "bb3aeb833bf86bb49baabcbd23507fd751ce7f6d37c6ee07ec99927898f7ea2d",
+      "width": 10,
+      "height": 7,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "gradient_1_nearest.png",
+      "sha256": "631166bcdfc9cabcceb7889725077bb33977eca617ef208a7c4e780888ab1c13",
+      "width": 5,
+      "height": 4,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "gradient_1_rotsprite.png",
+      "sha256": "4b190233811efa524ac28631c12f940341b406a77267f6a852c3f7551bbd6801",
+      "width": 5,
+      "height": 4,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "gradient_205_nearest.png",
+      "sha256": "eb6e5b75652be23b4b6923fe545ecf5d89462623b63cd08688d05cda54ab446f",
+      "width": 5,
+      "height": 5,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "gradient_205_rotsprite.png",
+      "sha256": "0c2820547446d3f66a24990a39fcc7fddb81fe63990df77049aaefe7fb696de4",
+      "width": 5,
+      "height": 5,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "gradient_359_nearest.png",
+      "sha256": "05d1abfc7e77f7eb9f798f19372c7bbd90ae6b571b1e18ea0666578c40624bd8",
+      "width": 5,
+      "height": 4,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "gradient_359_rotsprite.png",
+      "sha256": "30b05da08c84f99f75654610cfbd6994d8c9aa7e041b6271c0daadbd814a9d07",
+      "width": 5,
+      "height": 4,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "gradient_45_nearest.png",
+      "sha256": "c58c457f6ec45b5fb1196ca6222d6e5cc90a9708df335122707b99158a778bea",
+      "width": 5,
+      "height": 5,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "gradient_45_rotsprite.png",
+      "sha256": "c09dc14b6dd2c2750638c7984b42b11ad310164c5263fc1a32db8ece50cbf80d",
+      "width": 5,
+      "height": 5,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "gradient_4_nearest.png",
+      "sha256": "631166bcdfc9cabcceb7889725077bb33977eca617ef208a7c4e780888ab1c13",
+      "width": 5,
+      "height": 4,
+      "provenance": "legacy-unverified"
+    },
+    {
+      "file": "gradient_4_rotsprite.png",
+      "sha256": "4b190233811efa524ac28631c12f940341b406a77267f6a852c3f7551bbd6801",
+      "width": 5,
+      "height": 4,
+      "provenance": "legacy-unverified"
+    }
+  ]
+}

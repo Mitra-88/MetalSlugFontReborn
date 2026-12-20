@@ -36,15 +36,31 @@ def test_config_survives_corrupt_file(tmp_path):
 def test_config_survives_oversized_file(tmp_path):
     path = tmp_path / "config.toml"
     path.write_text(
-        "# padding\n" * (ui_common.MAX_FILE_SIZE_BYTES // 10 + 10),
+        "# padding\n" * (ui_common.MAX_FILE_SIZE_BYTES // 10 + 10)
+        + 'theme = "Dark"\n',
         encoding="utf-8",
     )
     assert path.stat().st_size > ui_common.MAX_FILE_SIZE_BYTES
-    assert Config(path).get("theme", "Dark") == "Dark"
+    assert Config(path).get("theme", "Light") == "Light"
 
 
 def test_config_missing_file_uses_empty_document(tmp_path):
     assert Config(tmp_path / "absent.toml").get("theme") is None
+
+
+def test_config_save_failure_keeps_original_and_cleans_part(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('theme = "Light"\n', encoding="utf-8")
+    cfg = Config(path)
+
+    def fail_replace(*_args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ui_common.os, "replace", fail_replace)
+    cfg.set("theme", "Dark")
+    assert path.read_text(encoding="utf-8") == 'theme = "Light"\n'
+    assert not list(tmp_path.glob("*.part"))
+    assert Config(path).get("theme") == "Light"
 
 
 def test_resolve_auto_theme(qapp):

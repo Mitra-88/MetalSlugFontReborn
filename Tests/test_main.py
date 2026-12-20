@@ -334,6 +334,7 @@ def test_save_prompt_moves_to_first_generation(qapp, tmp_path, monkeypatch):
         window.generate_image()
         assert asked == []
     finally:
+        window._generating = False
         window.close()
 
     config_path.write_text("", encoding="utf-8")
@@ -346,6 +347,7 @@ def test_save_prompt_moves_to_first_generation(qapp, tmp_path, monkeypatch):
         window.generate_image()
         assert asked == [1]
     finally:
+        window._generating = False
         window.close()
 
 
@@ -441,5 +443,201 @@ def test_output_size_updates_preview_immediately(qapp, monkeypatch, tmp_path):
         assert window.preview_label.size().width() > before
         window.scale_select.setCurrentIndex(0)
         assert "56 x 32" in window.dimensions_label.text()
+    finally:
+        window.close()
+
+
+def test_worker_process_saves_scaled_png_and_reports_dimensions(qapp, tmp_path):
+    import time
+    from pathlib import Path
+
+    from PIL import Image
+
+    from image_generation import generate_image, get_font_paths
+
+    scale = 2
+    reference, base_width, base_height = generate_image(
+        "Hi",
+        "reference.png",
+        get_font_paths(1, "Blue"),
+        None,
+        compress_level=0,
+        return_image=True,
+        scale=1,
+    )
+    expected_width = base_width * scale
+    expected_height = base_height * scale
+    worker = ImageWorker()
+    finished = []
+    failed = []
+    worker.finished.connect(
+        lambda path, width, height, start: finished.append(
+            (path, width, height, start)
+        )
+    )
+    worker.failed.connect(lambda message, reveal: failed.append((message, reveal)))
+    worker.process(
+        {
+            "text": "Hi",
+            "font": 1,
+            "color": "Blue",
+            "save_path": str(tmp_path),
+            "compress_level": 0,
+            "scale": scale,
+        }
+    )
+    assert failed == []
+    assert len(finished) == 1
+    path, width, height, start = finished[0]
+    assert (width, height) == (expected_width, expected_height)
+    assert Path(path).parent == tmp_path
+    assert Path(path).is_file()
+    assert start <= time.time()
+    expected_pixels = reference.resize(
+        (expected_width, expected_height), Image.Resampling.NEAREST
+    ).tobytes()
+    with Image.open(path) as saved:
+        assert saved.size == (expected_width, expected_height)
+        assert saved.convert("RGBA").tobytes() == expected_pixels
+
+
+def test_worker_process_failure_reports_missing_asset(qapp, tmp_path):
+    worker = ImageWorker()
+    failed = []
+    worker.failed.connect(lambda message, reveal: failed.append((message, reveal)))
+    worker.process(
+        {
+            "text": "@",
+            "font": 1,
+            "color": "Blue",
+            "save_path": str(tmp_path),
+            "compress_level": 0,
+            "scale": 1,
+        }
+    )
+    assert len(failed) == 1
+    message, reveal = failed[0]
+    assert "not available" in message
+    assert reveal is True
+
+
+def test_worker_process_failure_reports_unavailable_save_folder(qapp, tmp_path):
+    worker = ImageWorker()
+    failed = []
+    finished = []
+    worker.finished.connect(lambda *args: finished.append(args))
+    worker.failed.connect(lambda message, reveal: failed.append((message, reveal)))
+    missing = tmp_path / "missing"
+    worker.process(
+        {
+            "text": "Hi",
+            "font": 1,
+            "color": "Blue",
+            "save_path": str(missing),
+            "compress_level": 0,
+            "scale": 1,
+        }
+    )
+    assert finished == []
+    assert len(failed) == 1
+    message, reveal = failed[0]
+    assert "save folder does not exist" in message
+    assert reveal is False
+
+
+def test_preview_queue_drops_stale_result_and_emits_latest(
+    qapp, tmp_path, monkeypatch
+):
+    from PIL import Image
+
+    import ui_common
+    from ui_common import Config
+
+    monkeypatch.setattr(ui_common, "config", Config(tmp_path / "config.toml"))
+    window = MainWindow()
+    try:
+        window._thread.quit()
+        window._thread.wait()
+        emitted = []
+        window.trigger_preview.connect(lambda params: emitted.append(params))
+        first = {"text": "First", "font": 1, "color": "Blue"}
+        latest = {"text": "Latest", "font": 1, "color": "Blue"}
+        window._request_preview(first)
+        assert emitted == [first]
+        assert window._preview_pending
+        window._request_preview(latest)
+        assert emitted == [first]
+        assert window._preview_queued is latest
+
+        stale = Image.new("RGBA", (2, 2), (255, 0, 0, 255))
+        window._on_preview_ready(stale)
+        assert emitted == [first, latest]
+        assert window._preview_pending
+        assert window._last_preview is None
+
+        fresh = Image.new("RGBA", (3, 3), (0, 0, 255, 255))
+        window._on_preview_ready(fresh)
+        assert not window._preview_pending
+        assert window._last_preview is fresh
+    finally:
+        window.close()
+
+
+def test_generation_failed_resets_ui_and_reveals_supported_button(
+    qapp, tmp_path, monkeypatch
+):
+    import ui_common
+    from ui_common import Config
+
+    monkeypatch.setattr(ui_common, "config", Config(tmp_path / "config.toml"))
+    errors = []
+    monkeypatch.setattr(
+        "main.QMessageBox.critical",
+        lambda *args: errors.append(args),
+    )
+    window = MainWindow()
+    try:
+        window.text_input.setPlainText("Hi")
+        window._generating = True
+        window.generate_btn.setText("Generating...")
+        window._title_status = "Generating..."
+        window.on_generation_failed("Missing asset", True)
+        assert not window._generating
+        assert window.generate_btn.text() == "Generate Image"
+        assert window.generate_btn.isEnabled()
+        assert "Generating" not in window.windowTitle()
+        assert errors and "Missing asset" in errors[0][2]
+        assert "Some characters are missing" in window.supported_btn.text()
+    finally:
+        window.close()
+
+
+def test_generation_finished_resets_ui_and_marks_saved(
+    qapp, tmp_path, monkeypatch
+):
+    import time
+
+    from PIL import Image
+
+    import ui_common
+    from ui_common import Config
+
+    monkeypatch.setattr(ui_common, "config", Config(tmp_path / "config.toml"))
+    monkeypatch.setattr("main.QMessageBox.exec", lambda self: 0)
+    monkeypatch.setattr("main.QMessageBox.clickedButton", lambda self: None)
+    window = MainWindow()
+    try:
+        window.text_input.setPlainText("Hi")
+        window._generating = True
+        window.generate_btn.setText("Generating...")
+        window._title_status = "Generating..."
+        saved = tmp_path / "saved.png"
+        Image.new("RGBA", (6, 4), (255, 0, 0, 255)).save(saved)
+        window.on_generation_finished(str(saved), 6, 4, time.time() - 0.1)
+        assert not window._generating
+        assert window.generate_btn.text() == "Generate Image"
+        assert window.generate_btn.isEnabled()
+        assert window._title_status == "Image saved"
+        assert "Image saved" in window.windowTitle()
     finally:
         window.close()

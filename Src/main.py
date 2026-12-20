@@ -131,7 +131,7 @@ ZOOM_MAX = 100
 ZOOM_DEFAULT = 100
 ZOOM_SLIDER_WIDTH = 120
 
-THREAD_WAIT_TIMEOUT_MS = 3000
+THREAD_CLOSE_WAIT_MS = 500
 TITLE_STATUS_DURATION_MS = 4000
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -358,6 +358,12 @@ class ImageWorker(QObject):
     @Slot(dict)
     def process(self, params):
         try:
+            save_dir = Path(params["save_path"])
+            if not save_dir.is_dir():
+                self.failed.emit(
+                    f"The save folder does not exist:\n{save_dir}", False
+                )
+                return
             start = time()
             filename = generate_filename(params["text"])
             font_paths = get_font_paths(params["font"], params["color"])
@@ -398,6 +404,7 @@ class MainWindow(QMainWindow):
         self._title_status = None
         self._generating = False
         self._closed = False
+        self._close_pending = False
         self._last_skipped = []
         self._theme_actions = {}
         self._theme_follower_connected = False
@@ -538,21 +545,52 @@ class MainWindow(QMainWindow):
         self._worker.preview_failed.connect(self._on_preview_failed)
         self.trigger_generation.connect(self._worker.process)
         self.trigger_preview.connect(self._worker.process_preview)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._on_thread_finished)
 
         self._thread.start(QThread.Priority.LowPriority)
 
     def closeEvent(self, event):
-        self._closed = True
-        if self._theme_follower_connected:
-            QApplication.styleHints().colorSchemeChanged.disconnect(
-                self._on_system_theme_changed
-            )
-            self._theme_follower_connected = False
-        self._thread.quit()
-        if not self._thread.wait(THREAD_WAIT_TIMEOUT_MS):
-            self._thread.terminate()
-            self._thread.wait(1000)
+        if self._close_pending:
+            event.ignore()
+            return
+        if not self._closed:
+            self._closed = True
+            self.preview_timer.stop()
+            self._preview_queued = None
+            if self._theme_follower_connected:
+                QApplication.styleHints().colorSchemeChanged.disconnect(
+                    self._on_system_theme_changed
+                )
+                self._theme_follower_connected = False
+        if self._generating and self._thread.isRunning():
+            self._close_pending = True
+            event.ignore()
+            return
+        if self._thread.isRunning():
+            self._close_pending = True
+            self._thread.quit()
+            if not self._thread.wait(THREAD_CLOSE_WAIT_MS):
+                event.ignore()
+                return
+            self._close_pending = False
+        self._generating = False
+        self._preview_pending = False
+        self._preview_queued = None
         super().closeEvent(event)
+
+    @Slot()
+    def _on_thread_finished(self):
+        if not self._close_pending:
+            return
+        if self._thread.isRunning() and not self._thread.wait(THREAD_CLOSE_WAIT_MS):
+            QTimer.singleShot(THREAD_CLOSE_WAIT_MS, self._on_thread_finished)
+            return
+        self._close_pending = False
+        self._generating = False
+        self._preview_pending = False
+        self._preview_queued = None
+        self.close()
 
     def setup_ui(self):
         self._preview_user_zoomed = False
@@ -1116,6 +1154,8 @@ class MainWindow(QMainWindow):
         self._request_preview(params)
 
     def _request_preview(self, params):
+        if self._closed:
+            return
         if self._preview_pending:
             self._preview_queued = params
             return
@@ -1370,9 +1410,11 @@ class MainWindow(QMainWindow):
             open_supported_characters(self)
 
     def generate_image(self):
-        if self._generating:
+        if self._closed or self._generating:
             return
         self.prompt_save_location()
+        if self._closed:
+            return
         params = self._collect_params()
         self._last_skipped = params.get("skipped", [])
         if not params.get("text", ""):
@@ -1443,6 +1485,9 @@ class MainWindow(QMainWindow):
     @Slot(str, int, int, float)
     def on_generation_finished(self, image_path, width, height, start_time):
         if self._closed:
+            self._generating = False
+            if self._close_pending:
+                self._thread.quit()
             return
         self._generating = False
         self.generate_btn.setText("Generate Image")
@@ -1515,6 +1560,9 @@ class MainWindow(QMainWindow):
     @Slot(str, bool)
     def on_generation_failed(self, error_msg, reveal_supported_button):
         if self._closed:
+            self._generating = False
+            if self._close_pending:
+                self._thread.quit()
             return
         self._generating = False
         self.generate_btn.setText("Generate Image")

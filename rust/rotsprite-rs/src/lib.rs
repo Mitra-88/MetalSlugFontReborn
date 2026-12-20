@@ -79,10 +79,12 @@ fn epx_quad(p: u32, up: u32, down: u32, left: u32, right: u32) -> (u32, u32, u32
 }
 
 fn scale2x_pass(src: &[u32], w: usize, h: usize) -> Result<(Vec<u32>, usize, usize), ()> {
-    let ow = w * 2;
-    let mut out = try_neutral_vec(ow * h * 2)?;
+    let ow = w.checked_mul(2).ok_or(())?;
+    let oh = h.checked_mul(2).ok_or(())?;
+    let out_len = ow.checked_mul(oh).ok_or(())?;
+    let mut out = try_neutral_vec(out_len)?;
     if w == 0 || h == 0 {
-        return Ok((out, ow, h * 2));
+        return Ok((out, ow, oh));
     }
     for y in 0..h {
         let y_up = if y > 0 { y - 1 } else { 0 };
@@ -134,7 +136,7 @@ fn scale2x_pass(src: &[u32], w: usize, h: usize) -> Result<(Vec<u32>, usize, usi
         out_bottom[xi] = bl;
         out_bottom[xi + 1] = br;
     }
-    Ok((out, ow, h * 2))
+    Ok((out, ow, oh))
 }
 
 fn round5(value: f32) -> f32 {
@@ -213,7 +215,8 @@ fn fixdiv(a: i64, b: i64) -> i64 {
 }
 
 fn out_of_range(value: i64, size: usize) -> bool {
-    (((value >> 16) as i32) as u32) >= size as u32
+    let index = value >> 16;
+    index < 0 || index as usize >= size
 }
 
 fn scanline_bounds(
@@ -301,7 +304,8 @@ fn parallelogram(
     dh: usize,
     corners: &[(i64, i64); 4],
 ) -> Result<Vec<u32>, ()> {
-    let mut out = try_neutral_vec(dw * dh)?;
+    let total = dw.checked_mul(dh).ok_or(())?;
+    let mut out = try_neutral_vec(total)?;
     if dw == 0 || dh == 0 {
         return Ok(out);
     }
@@ -494,9 +498,11 @@ fn scale_axis(src_n: usize, dst_n: usize) -> Result<Vec<usize>, ()> {
         out.resize(dst_n, 0);
         return Ok(out);
     }
-    let step = fixdiv(((src_n - 1) as i64) << 16, ((dst_n - 1) as i64) << 16);
+    let src_span = (src_n - 1).checked_mul(65536).ok_or(())? as i64;
+    let dst_span = (dst_n - 1).checked_mul(65536).ok_or(())? as i64;
+    let step = fixdiv(src_span, dst_span);
     for i in 0..dst_n {
-        let x = i as i64 * step;
+        let x = (i as i64).checked_mul(step).ok_or(())?;
         out.push(((x >> 16) + ((x & 0x8000) >> 15)) as usize);
     }
     Ok(out)
@@ -507,6 +513,14 @@ fn near_right_angle(angle: f64) -> bool {
     remainder < 0.01 || (remainder - 90.0).abs() < 0.01
 }
 
+fn normalize_angle(angle_deg: f64) -> Option<f64> {
+    if !angle_deg.is_finite() {
+        return None;
+    }
+    let angle = angle_deg.rem_euclid(360.0);
+    Some(if angle > 180.0 { angle - 360.0 } else { angle })
+}
+
 fn rotate_impl(
     src: &[u32],
     w: usize,
@@ -515,8 +529,7 @@ fn rotate_impl(
     mode: Mode,
     force_rotsprite: bool,
 ) -> Result<(Vec<u32>, usize, usize), ()> {
-    let angle = angle_deg.rem_euclid(360.0);
-    let angle = if angle > 180.0 { angle - 360.0 } else { angle };
+    let angle = normalize_angle(angle_deg).ok_or(())?;
     let mode = if !force_rotsprite && near_right_angle(angle) {
         Mode::Nearest
     } else {
@@ -536,6 +549,10 @@ fn rotate_impl(
     }
 }
 
+/// # Panics
+///
+/// Panics if the source dimensions are inconsistent or an internal allocation
+/// fails. `rotate_impl` and `msfr_rotate` report failure instead of panicking.
 pub fn rotate(
     src: &[u32],
     w: usize,
@@ -578,17 +595,18 @@ fn rotate_upscaled(
     let dst_w = rot_w.min((out_w as i64 - xmin).max(0) as usize);
     let dst_h = rot_h.min((out_h as i64 - ymin).max(0) as usize);
 
-    let mut out = try_neutral_vec(out_w * out_h)?;
+    let out_pixels = out_w.checked_mul(out_h).ok_or(())?;
+    let mut out = try_neutral_vec(out_pixels)?;
     if rot_w > 0 && rot_h > 0 && dst_w > 0 && dst_h > 0 {
+        let scaled_w = rot_w.checked_mul(factor).ok_or(())?;
+        let scaled_h = rot_h.checked_mul(factor).ok_or(())?;
         let mut scaled = [(0i64, 0i64); 4];
         for (i, &(x, y)) in corners.iter().enumerate() {
             scaled[i] = (
-                (x - xmin) * factor as i64,
-                (y - ymin) * factor as i64,
+                (x - xmin).checked_mul(factor as i64).ok_or(())?,
+                (y - ymin).checked_mul(factor as i64).ok_or(())?,
             );
         }
-        let scaled_w = rot_w * factor;
-        let scaled_h = rot_h * factor;
         let rotated = parallelogram(pixels, uw, uh, scaled_w, scaled_h, &scaled)?;
         let xs = scale_axis(scaled_w, dst_w)?;
         let ys = scale_axis(scaled_h, dst_h)?;
@@ -650,10 +668,19 @@ fn rotate_rotsprite(
 }
 
 #[unsafe(no_mangle)]
-// Safety: caller must keep `src` readable for `src_len` bytes and `out`
-// writable for `out_cap` bytes, with all output pointers non-null, for the
-// duration of the call.
-pub extern "C" fn msfr_rotate(
+/// Rotates packed RGBA pixels clockwise and writes the result into caller storage.
+///
+/// # Safety
+///
+/// `src` must point to readable storage of `src_len` bytes, and `out` must point
+/// to writable storage of `out_cap` bytes. `out_len`, `out_w`, and `out_h` must
+/// be valid aligned pointers to writable storage. The caller must not pass
+/// aliasing buffers, and the storage ranges of `src`, `out`, `out_len`, `out_w`,
+/// and `out_h` must not overlap. `src_len` must equal `w * h * 4` bytes.
+///
+/// On error this returns a nonzero code without writing to `out`, `out_len`,
+/// `out_w`, or `out_h`.
+pub unsafe extern "C" fn msfr_rotate(
     src: *const u8,
     src_len: usize,
     w: u32,
@@ -670,32 +697,54 @@ pub extern "C" fn msfr_rotate(
     if src.is_null() || out.is_null() || out_len.is_null() || out_w.is_null() || out_h.is_null() {
         return 1;
     }
-    if src_len != w as usize * h as usize * 4 || w == 0 || h == 0 {
+    if w == 0 || h == 0 || !angle_deg.is_finite() {
         return 1;
     }
-    let src_bytes = unsafe { std::slice::from_raw_parts(src, src_len) };
-
     let pixel_mode = match mode {
         0 => Mode::RotSprite,
         1 => Mode::Nearest,
         _ => return 1,
     };
-
+    let w = w as usize;
+    let h = h as usize;
+    let expected_len = match w.checked_mul(h).and_then(|n| n.checked_mul(4)) {
+        Some(len) => len,
+        None => return 1,
+    };
+    if src_len != expected_len {
+        return 1;
+    }
+    let angle = match normalize_angle(angle_deg) {
+        Some(angle) => angle,
+        None => return 1,
+    };
+    let (planned_w, planned_h, _) = rotation_geometry(w, h, angle);
+    if planned_w > u32::MAX as usize || planned_h > u32::MAX as usize {
+        return 3;
+    }
+    let planned_bytes = match planned_w
+        .checked_mul(planned_h)
+        .and_then(|n| n.checked_mul(4))
+    {
+        Some(len) => len,
+        None => return 3,
+    };
+    if planned_bytes > out_cap {
+        return 2;
+    }
+    let src_bytes = unsafe { std::slice::from_raw_parts(src, src_len) };
     let pixels = match bytes_to_pixels(src_bytes) {
         Ok(pixels) => pixels,
         Err(()) => return 3,
     };
-    let (rotated, rw, rh) = match rotate_impl(
-        &pixels,
-        w as usize,
-        h as usize,
-        angle_deg,
-        pixel_mode,
-        force_rotsprite != 0,
-    ) {
-        Ok(rotated) => rotated,
-        Err(()) => return 3,
-    };
+    let (rotated, rw, rh) =
+        match rotate_impl(&pixels, w, h, angle, pixel_mode, force_rotsprite != 0) {
+            Ok(rotated) => rotated,
+            Err(()) => return 3,
+        };
+    if rw > u32::MAX as usize || rh > u32::MAX as usize {
+        return 3;
+    }
     let rgba = match pixels_to_bytes(&rotated) {
         Ok(rgba) => rgba,
         Err(()) => return 3,
@@ -894,5 +943,193 @@ mod tests {
             let out = parallelogram(&src, w, h, *dw, *dh, corners).unwrap();
             assert_eq!(out, expected[i], "case {i}");
         }
+    }
+
+    #[test]
+    fn msfr_rotate_reports_invalid_arguments_without_writes() {
+        let pixels = vec![
+            pack(255, 0, 0, 255),
+            pack(0, 255, 0, 255),
+            pack(0, 0, 255, 255),
+            pack(255, 255, 0, 255),
+        ];
+        let src = pixels_to_bytes(&pixels).unwrap();
+        let mut out = [0xAAu8; 64];
+        let mut out_len = 777usize;
+        let mut out_w = 11u32;
+        let mut out_h = 12u32;
+        let call = |src_ptr: *const u8,
+                    src_len: usize,
+                    w: u32,
+                    h: u32,
+                    angle: f64,
+                    mode: u32,
+                    out_cap: usize,
+                    out: *mut u8,
+                    out_len: *mut usize,
+                    out_w: *mut u32,
+                    out_h: *mut u32| {
+            unsafe {
+                msfr_rotate(
+                    src_ptr, src_len, w, h, angle, mode, 0, out, out_cap, out_len, out_w, out_h,
+                )
+            }
+        };
+        assert_eq!(
+            call(
+                std::ptr::null(),
+                src.len(),
+                2,
+                2,
+                30.0,
+                0,
+                out.len(),
+                out.as_mut_ptr(),
+                &mut out_len,
+                &mut out_w,
+                &mut out_h,
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                src.as_ptr(),
+                src.len(),
+                2,
+                2,
+                30.0,
+                9,
+                out.len(),
+                out.as_mut_ptr(),
+                &mut out_len,
+                &mut out_w,
+                &mut out_h,
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                src.as_ptr(),
+                src.len(),
+                0,
+                2,
+                30.0,
+                0,
+                out.len(),
+                out.as_mut_ptr(),
+                &mut out_len,
+                &mut out_w,
+                &mut out_h,
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                src.as_ptr(),
+                src.len() - 1,
+                2,
+                2,
+                30.0,
+                0,
+                out.len(),
+                out.as_mut_ptr(),
+                &mut out_len,
+                &mut out_w,
+                &mut out_h,
+            ),
+            1
+        );
+        for angle in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                call(
+                    src.as_ptr(),
+                    src.len(),
+                    2,
+                    2,
+                    angle,
+                    0,
+                    out.len(),
+                    out.as_mut_ptr(),
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                ),
+                1
+            );
+        }
+        assert_eq!(
+            call(
+                src.as_ptr(),
+                src.len(),
+                2,
+                2,
+                30.0,
+                0,
+                0,
+                out.as_mut_ptr(),
+                &mut out_len,
+                &mut out_w,
+                &mut out_h,
+            ),
+            2
+        );
+        assert_eq!(out, [0xAAu8; 64]);
+        assert_eq!((out_len, out_w, out_h), (777, 11, 12));
+    }
+
+    #[test]
+    fn msfr_rotate_writes_exact_valid_output_within_capacity() {
+        let pixels = vec![
+            pack(255, 0, 0, 255),
+            pack(0, 255, 0, 255),
+            pack(0, 0, 255, 255),
+            pack(255, 255, 0, 255),
+        ];
+        let src = pixels_to_bytes(&pixels).unwrap();
+        let expected = rotate(&pixels, 2, 2, 45.0, Mode::Nearest);
+        let expected_bytes = pixels_to_bytes(&expected.0).unwrap();
+        let mut out = [0xAAu8; 128];
+        let mut out_len = 0usize;
+        let mut out_w = 0u32;
+        let mut out_h = 0u32;
+        let rc = unsafe {
+            msfr_rotate(
+                src.as_ptr(),
+                src.len(),
+                2,
+                2,
+                45.0,
+                1,
+                0,
+                out.as_mut_ptr(),
+                expected_bytes.len(),
+                &mut out_len,
+                &mut out_w,
+                &mut out_h,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!((out_w as usize, out_h as usize), (expected.1, expected.2));
+        assert_eq!(out_len, expected_bytes.len());
+        assert_eq!(&out[..out_len], expected_bytes.as_slice());
+        assert!(out[out_len..].iter().all(|&byte| byte == 0xAA));
+    }
+
+    #[test]
+    fn dimension_products_fail_before_allocation() {
+        assert!(scale2x_pass(&[], usize::MAX, 1).is_err());
+        assert!(scale2x_pass(&[], 0, usize::MAX).is_err());
+        assert!(parallelogram(&[], 1, 1, usize::MAX, 2, &[(0, 0); 4]).is_err());
+        assert!(rotate_upscaled(&[], 0, 0, 8, usize::MAX, 2, &[(0, 0); 4]).is_err());
+        assert!(scale_axis(usize::MAX, 2).is_err());
+        assert!(rotate_impl(&[], 0, 0, f64::NAN, Mode::Nearest, false).is_err());
+    }
+
+    #[test]
+    fn out_of_range_rejects_negative_and_high_coordinates() {
+        assert!(!out_of_range(0, 1));
+        assert!(out_of_range(-65536, 8));
+        assert!(out_of_range(8i64 << 16, 8));
+        assert!(out_of_range((u32::MAX as i64 + 1) << 16, 8));
     }
 }
