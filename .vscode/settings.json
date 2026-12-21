@@ -1,0 +1,6 @@
+{
+  "rust-analyzer.linkedProjects": [
+    "rust/rotsprite-rs/Cargo.toml"
+  ],
+  "rust-analyzer.check.extraArgs": []
+}
