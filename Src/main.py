@@ -583,7 +583,7 @@ class MainWindow(QMainWindow):
     def _on_thread_finished(self):
         if not self._close_pending:
             return
-        if self._thread.isRunning() and not self._thread.wait(THREAD_CLOSE_WAIT_MS):
+        if not self._thread.wait(THREAD_CLOSE_WAIT_MS):
             QTimer.singleShot(THREAD_CLOSE_WAIT_MS, self._on_thread_finished)
             return
         self._close_pending = False

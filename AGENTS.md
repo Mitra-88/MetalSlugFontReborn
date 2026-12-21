@@ -89,7 +89,7 @@ uv owns the interpreter: `.python-version` pins 3.15 and `uv sync` builds `.venv
 
 **Threading**
 
-- One worker `QObject` on one `QThread` for the app's lifetime, coalescing state on the GUI thread, no locks. Deadlock is structurally impossible and the one accepted race is a double sprite decode. The GUI waits on the worker only for the 3 s shutdown join.
+- One worker `QObject` on one `QThread` for the app's lifetime, coalescing state on the GUI thread, no locks. Deadlock is structurally impossible and the one accepted race is a double sprite decode. The GUI waits on the worker only for the shutdown join. `QThread.finished` fires in Qt's `Finishing` state, where `isRunning()` is already false while deferred deletion and thread cleanup continue; `_on_thread_finished` must call `wait()` directly and only close after it returns true, or closing the GUI while the worker holds a striped Qt signal lock and blocks on the GIL deadlocks.
 - Preview contract: at most one job in flight, `_preview_queued` holds the newest parameters, and when `_flush_preview_queue()` returns True the arriving result is stale and must be dropped without display.
 - Startup order is load-bearing: the preview and char-count timers are created at the top of `setup_ui`, before `textChanged` is connected. A font-less frozen environment fires `textChanged` during construction, which crashed the bundle until the timers moved up.
 
