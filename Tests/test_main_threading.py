@@ -72,12 +72,15 @@ def test_generation_runs_on_worker_thread_and_completes_on_gui_thread(
 def test_close_during_active_generation_waits_for_worker(tmp_path):
     script = textwrap.dedent(
         """
+        import atexit
+        import faulthandler
         import os
         import sys
         import threading
         import time
         from pathlib import Path
 
+        faulthandler.dump_traceback_later(20, exit=True)
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         repo = Path.cwd()
         sys.path[:0] = [
@@ -204,12 +207,15 @@ def test_close_during_active_generation_waits_for_worker(tmp_path):
 def test_close_while_generation_queued_preserves_accepted_work(tmp_path):
     script = textwrap.dedent(
         """
+        import atexit
+        import faulthandler
         import os
         import sys
         import threading
         import time
         from pathlib import Path
 
+        faulthandler.dump_traceback_later(20, exit=True)
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         repo = Path.cwd()
         sys.path[:0] = [
