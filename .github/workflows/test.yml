@@ -77,7 +77,8 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           MSFR_REQUIRE_NATIVE: "1"
           PYTHONUNBUFFERED: "1"
-        run: uv run --frozen --no-sync python -m pytest -v -o faulthandler_timeout=120
+        run: |
+          uv run --frozen --no-sync python -c "import faulthandler, sys, pytest; faulthandler.dump_traceback_later(150, exit=True); rc = pytest.main(['-v', '-o', 'faulthandler_timeout=120']); faulthandler.cancel_dump_traceback_later(); sys.exit(rc)"
 
       - name: Ruff
         run: uv run --frozen --no-sync python -m ruff check Src Tests Tools
