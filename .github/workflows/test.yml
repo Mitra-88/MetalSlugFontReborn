@@ -78,6 +78,7 @@ jobs:
           MSFR_REQUIRE_NATIVE: "1"
           PYTHONUNBUFFERED: "1"
         run: |
+          # Fail with thread stacks if Qt teardown hangs after the tests finish.
           uv run --frozen --no-sync python -c "import faulthandler, sys, pytest; faulthandler.dump_traceback_later(150, exit=True); rc = pytest.main(['-v', '-o', 'faulthandler_timeout=120']); faulthandler.cancel_dump_traceback_later(); sys.exit(rc)"
 
       - name: Ruff
