@@ -565,10 +565,12 @@ class MainWindow(QMainWindow):
                 self._theme_follower_connected = False
         if self._generating and self._thread.isRunning():
             self._close_pending = True
+            self.setEnabled(False)
             event.ignore()
             return
         if self._thread.isRunning():
             self._close_pending = True
+            self.setEnabled(False)
             self._thread.quit()
             if not self._thread.wait(THREAD_CLOSE_WAIT_MS):
                 event.ignore()
@@ -1045,7 +1047,11 @@ class MainWindow(QMainWindow):
             self._apply_zoom_to_preview()
 
     def update_generate_button_state(self):
-        has_text = bool(self.text_input.toPlainText().strip()) and not self._generating
+        has_text = (
+            bool(self.text_input.toPlainText().strip())
+            and not self._generating
+            and not self._closed
+        )
         self.generate_btn.setEnabled(has_text)
         self.advanced_btn.setEnabled(has_text)
         self.clear_button.setEnabled(bool(self.text_input.toPlainText()))
@@ -1367,6 +1373,8 @@ class MainWindow(QMainWindow):
                 break
 
     def select_save_path(self):
+        if self._closed:
+            return
         if path := QFileDialog.getExistingDirectory(
             self, "Select Save Location", str(self.save_path)
         ):
@@ -1430,6 +1438,8 @@ class MainWindow(QMainWindow):
         self.trigger_generation.emit(params)
 
     def open_advanced_editor(self):
+        if self._closed:
+            return
         params = self._collect_params()
         if not params.get("text", ""):
             if params.get("skipped"):

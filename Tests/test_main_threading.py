@@ -562,9 +562,27 @@ def test_close_during_active_preview_finishes_safely(qapp, tmp_path, monkeypatch
 
     window = MainWindow()
     monkeypatch.setattr(main_module, "generate_image", slow_preview)
+    editor_dialogs = []
+    picker_calls = []
+
+    class FakeEditorDialog:
+        def __init__(self, *args, **kwargs):
+            editor_dialogs.append(args)
+
+        def exec(self):
+            pass
+
+    monkeypatch.setattr(main_module, "AdvancedEditorDialog", FakeEditorDialog)
+    monkeypatch.setattr(
+        main_module.QFileDialog,
+        "getExistingDirectory",
+        lambda *args, **kwargs: picker_calls.append(args) or "",
+    )
     window.preview_timer.stop()
     try:
         window.show()
+        window.preview_timer.stop()
+        window.text_input.setPlainText("Hi")
         window.preview_timer.stop()
         window._request_preview({"text": "Hi", "font": 1, "color": "Blue"})
         deadline = time.monotonic() + 5
@@ -576,6 +594,14 @@ def test_close_during_active_preview_finishes_safely(qapp, tmp_path, monkeypatch
         assert window._close_pending is True
         assert window.isVisible()
         assert window._thread.isRunning()
+        assert not window.isEnabled()
+        window.open_advanced_editor()
+        window.select_save_path()
+        window.update_generate_button_state()
+        assert editor_dialogs == []
+        assert picker_calls == []
+        assert not window.generate_btn.isEnabled()
+        assert not window.advanced_btn.isEnabled()
 
         release.set()
         deadline = time.monotonic() + 10
