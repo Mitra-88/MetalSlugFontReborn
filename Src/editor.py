@@ -2442,8 +2442,13 @@ class AdvancedEditorDialog(QDialog):
         self._fit_panel(splitter, panel_scroll, panel)
 
     def _panel_min_width(self, scroll, content):
-        chrome = scroll.frameWidth() * 2 + self.style().pixelMetric(
-            QStyle.PixelMetric.PM_ScrollBarExtent
+        extent = max(
+            self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent),
+            scroll.verticalScrollBar().sizeHint().width(),
+        )
+        chrome = max(
+            scroll.frameWidth() * 2 + extent,
+            scroll.width() - scroll.viewport().width(),
         )
         return max(PANEL_WIDTH, content.sizeHint().width() + chrome)
 

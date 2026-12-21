@@ -1584,12 +1584,19 @@ def test_zoom_entry_stays_compact_and_grows_with_text(qapp, tmp_path):
     dialog = make_dialog(tmp_path)
     try:
         entry = dialog.zoom_entry
+        metrics = entry.fontMetrics()
         base = entry.minimumWidth()
+        assert base == metrics.horizontalAdvance("100") + 20
         entry.set_zoom(2.0)
-        assert entry.minimumWidth() == base
+        assert entry.minimumWidth() == max(
+            metrics.horizontalAdvance("100"), metrics.horizontalAdvance("200")
+        ) + 20
         assert entry.text() == "200"
         entry.set_zoom(64.0)
         assert entry.minimumWidth() > base
+        assert entry.minimumWidth() == max(
+            metrics.horizontalAdvance("100"), metrics.horizontalAdvance("6400")
+        ) + 20
         assert entry.text() == "6400"
         entry.set_zoom(1.0)
         assert entry.minimumWidth() == base
@@ -3648,7 +3655,16 @@ def test_collapsible_groups_skip_combo_popups_and_refit_panel(qapp, tmp_path):
         assert dialog.panel_scroll.minimumWidth() > before
         content_width = dialog.panel_scroll.widget().sizeHint().width()
         assert dialog.panel_scroll.minimumWidth() >= content_width
-        assert dialog.panel_scroll.viewport().width() >= content_width
+        scroll = dialog.panel_scroll
+        assert scroll.viewport().width() >= content_width, (
+            scroll.width(),
+            scroll.viewport().width(),
+            content_width,
+            scroll.minimumWidth(),
+            scroll.frameWidth(),
+            scroll.verticalScrollBar().sizeHint().width(),
+            scroll.verticalScrollBar().width(),
+        )
         for group in (dialog.global_group, dialog.character_group):
             group.setChecked(False)
             qapp.processEvents()

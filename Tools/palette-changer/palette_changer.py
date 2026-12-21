@@ -3,14 +3,6 @@ import platform
 import sys
 from pathlib import Path
 
-from color_variants import (
-    adjust_color,
-    collect_palette,
-    export_recolored,
-    hue_shift,
-    list_png_files,
-    resolve_output_dir,
-)
 from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QIcon
@@ -29,6 +21,15 @@ from PySide6.QtWidgets import (
     QSlider,
     QVBoxLayout,
     QWidget,
+)
+
+from color_variants import (
+    adjust_color,
+    collect_palette,
+    export_recolored,
+    hue_shift,
+    list_png_files,
+    resolve_output_dir,
 )
 
 SWATCH_SIZE = 26

@@ -3,6 +3,8 @@ import os
 import shutil
 from pathlib import Path
 
+from PIL import Image
+
 from color_variants import (
     adjust_color,
     apply_adjustments,
@@ -14,7 +16,6 @@ from color_variants import (
     recolor_image,
     resolve_output_dir,
 )
-from PIL import Image
 
 ASSET_DIR = (
     Path(__file__).resolve().parents[1] / "Assets" / "Fonts" / "Font-1" / "MS-Blue"

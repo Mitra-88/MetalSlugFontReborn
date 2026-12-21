@@ -2,7 +2,6 @@ import re
 from pathlib import Path
 
 from make_versionfile import version_file_text
-
 from system_info import (
     APP_VERSION,
     build_date,
