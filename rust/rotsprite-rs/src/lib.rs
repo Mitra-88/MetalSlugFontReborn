@@ -551,8 +551,9 @@ fn rotate_impl(
 
 /// # Panics
 ///
-/// Panics if the source dimensions are inconsistent or an internal allocation
-/// fails. `rotate_impl` and `msfr_rotate` report failure instead of panicking.
+/// Panics if the source dimensions are inconsistent, the angle is not finite,
+/// or an internal allocation fails. `rotate_impl` and `msfr_rotate` report
+/// failure instead of panicking.
 pub fn rotate(
     src: &[u32],
     w: usize,
@@ -560,7 +561,7 @@ pub fn rotate(
     angle_deg: f64,
     mode: Mode,
 ) -> (Vec<u32>, usize, usize) {
-    rotate_impl(src, w, h, angle_deg, mode, false).expect("rotation allocation failed")
+    rotate_impl(src, w, h, angle_deg, mode, false).expect("rotation failed")
 }
 
 fn rotate_upscaled(
@@ -1123,6 +1124,12 @@ mod tests {
         assert!(rotate_upscaled(&[], 0, 0, 8, usize::MAX, 2, &[(0, 0); 4]).is_err());
         assert!(scale_axis(usize::MAX, 2).is_err());
         assert!(rotate_impl(&[], 0, 0, f64::NAN, Mode::Nearest, false).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "rotation failed")]
+    fn public_rotate_rejects_non_finite_angle() {
+        rotate(&[], 0, 0, f64::NAN, Mode::Nearest);
     }
 
     #[test]

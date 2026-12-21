@@ -582,6 +582,8 @@ def _rotate_native(image, angle, quality, force_rotsprite=False):
 
 
 def rotated_size(width, height, angle):
+    if not isfinite(angle):
+        raise ValueError("rotation angle must be a finite number")
     out_w, out_h, _ = _rotation_geometry(width, height, _wrap_angle(angle))
     return out_w, out_h
 

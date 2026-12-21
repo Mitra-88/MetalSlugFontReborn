@@ -686,16 +686,20 @@ class CharItem(QGraphicsPixmapItem):
         self._place()
 
     def set_rotation_centered(self, rotation):
-        if (
-            self._pending_center is not None
-            and (self.dx, self.dy) == self._pending_origin
-        ):
+        if self._pending_center is not None:
             center_x = self._pending_center.x()
             center_y = self._pending_center.y()
+            if self._pending_origin is not None:
+                center_x += self.dx - self._pending_origin[0]
+                center_y += self.dy - self._pending_origin[1]
         else:
-            ratio = self.scale_pct / (self._pixmap_scale or self.scale_pct)
-            width = self.pixmap().width() * ratio
-            height = self.pixmap().height() * ratio
+            width, height = _render_size(
+                self.sprite,
+                self.scale_pct,
+                self.rotation,
+                self.stretch_x,
+                self.stretch_y,
+            )
             center_x = self.base_x + self.dx + width / 2
             center_y = self.base_y + self.dy + height / 2
         self.rotation = rotation
@@ -1499,6 +1503,8 @@ class TransformBox:
                 item.dy = round(new_top - item.base_y)
             else:
                 item_rect = initial["rect"]
+                effective_x = item.stretch_x / initial["stretch_x"]
+                effective_y = item.stretch_y / initial["stretch_y"]
                 item_width, item_height = _render_size(
                     item.sprite,
                     item.scale_pct,
@@ -1509,30 +1515,30 @@ class TransformBox:
                 if handle_x == 0.0:
                     right = pivot_x + (
                         item_rect.right() - pivot_x
-                    ) * factor_x
+                    ) * effective_x
                     new_left = right - item_width
                 elif handle_x == 1.0:
                     new_left = pivot_x + (
                         item_rect.left() - pivot_x
-                    ) * factor_x
+                    ) * effective_x
                 else:
                     center_x = pivot_x + (
                         item_rect.center().x() - pivot_x
-                    ) * factor_x
+                    ) * effective_x
                     new_left = center_x - item_width / 2
                 if handle_y == 0.0:
                     bottom = pivot_y + (
                         item_rect.bottom() - pivot_y
-                    ) * factor_y
+                    ) * effective_y
                     new_top = bottom - item_height
                 elif handle_y == 1.0:
                     new_top = pivot_y + (
                         item_rect.top() - pivot_y
-                    ) * factor_y
+                    ) * effective_y
                 else:
                     center_y = pivot_y + (
                         item_rect.center().y() - pivot_y
-                    ) * factor_y
+                    ) * effective_y
                     new_top = center_y - item_height / 2
                 item.dx = round(new_left - item.base_x)
                 item.dy = round(new_top - item.base_y)
@@ -2168,6 +2174,7 @@ class ZoomEntry(QLineEdit):
         self.setObjectName("ZoomEntry")
         self.setReadOnly(False)
         self.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.setMaxLength(len(str(round(ZOOM_SCALES[-1] * 100))))
         self.setToolTip("Zoom level: type a percentage and press Enter.")
         self.setAccessibleName("Zoom level")
         self.editingFinished.connect(self._commit)
@@ -2183,8 +2190,10 @@ class ZoomEntry(QLineEdit):
     def _sync_width(self):
         metrics = self.fontMetrics()
         text = self.text() or "100"
+        max_text = str(round(ZOOM_SCALES[-1] * 100))
         reference = max(
-            metrics.horizontalAdvance("100"), metrics.horizontalAdvance(text)
+            metrics.horizontalAdvance("100"),
+            min(metrics.horizontalAdvance(text), metrics.horizontalAdvance(max_text)),
         )
         width = reference + 20
         self.setMinimumWidth(width)
@@ -2215,7 +2224,12 @@ class ZoomEntry(QLineEdit):
         except ValueError:
             self.restore_zoom()
             return
-        scale = max(ZOOM_SCALES[0], min(ZOOM_SCALES[-1], percent / 100))
+        if percent <= 0:
+            scale = ZOOM_SCALES[0]
+        elif percent >= ZOOM_SCALES[-1] * 100:
+            scale = ZOOM_SCALES[-1]
+        else:
+            scale = max(ZOOM_SCALES[0], percent / 100)
         nearest = min(ZOOM_SCALES, key=lambda entry: abs(entry - scale))
         self.zoom_committed.emit(nearest)
         self.setText(str(round(nearest * 100)))

@@ -209,6 +209,8 @@ def test_non_finite_angles_are_rejected():
     for angle in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError, match="finite"):
             rotate(image, angle, QUALITY_ROTSPRITE)
+        with pytest.raises(ValueError, match="finite"):
+            rotated_size(4, 3, angle)
 
 
 def test_rotation_geometry_uses_float32_corners():

@@ -3158,6 +3158,49 @@ def test_rotation_after_pending_scale_keeps_center(qapp, tmp_path):
         dialog.close()
 
 
+def test_rotation_after_nudged_pending_scale_keeps_center(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        item.rotation = 45
+        item.update_pixmap()
+        item._dispatcher = _RecordingDispatcher()
+        before = item.sceneBoundingRect().center()
+        dialog._apply_char_property("scale_pct", 400)
+        assert item._pending_center is not None
+        dialog._nudge(10, 5)
+        dialog._apply_char_property("rotation", 90)
+        after = item.sceneBoundingRect().center()
+        assert abs(after.x() - (before.x() + 10)) <= 0.5
+        assert abs(after.y() - (before.y() + 5)) <= 0.5
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_quarter_rotated_pending_scale_rotation_keeps_center(qapp, tmp_path):
+    dialog = make_dialog(tmp_path)
+    try:
+        item = dialog.items[0]
+        item.setSelected(True)
+        item.rotation = 90
+        item.update_pixmap()
+        dispatcher = _RecordingDispatcher()
+        item._dispatcher = dispatcher
+        before = item.sceneBoundingRect().center()
+        dialog._apply_char_property("scale_pct", 400)
+        assert dispatcher.requests
+        assert item._pending_center is None
+        dialog._apply_char_property("rotation", 180)
+        after = item.sceneBoundingRect().center()
+        assert abs(after.x() - before.x()) <= 0.5
+        assert abs(after.y() - before.y()) <= 0.5
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
 def test_render_during_drag_clears_pending_and_bounds(qapp, tmp_path):
     from editor import render_character
 
@@ -3261,6 +3304,19 @@ def test_unrotated_render_size_matches_render_character(qapp, tmp_path):
     )
     assert rendered.width == unrotated_render_size(sprite, 125, 328, 100)[0]
     assert rendered.height == unrotated_render_size(sprite, 125, 328, 100)[1]
+
+
+def test_render_size_quarter_turns_match_render_character(qapp, tmp_path):
+    from PIL import Image
+
+    from editor import QUALITY_ROTSPRITE, _render_size, render_character
+
+    sprite = Image.new("RGBA", (30, 50), (255, 0, 0, 255))
+    for rotation in (0, 90, 180, 270, -90):
+        rendered = render_character(
+            sprite, 125, rotation, QUALITY_ROTSPRITE, stretch_x=150, stretch_y=200
+        )
+        assert _render_size(sprite, 125, rotation, 150, 200) == rendered.size
 
 
 def test_appearance_pending_keeps_previous_pixmap(qapp, tmp_path):
@@ -3839,6 +3895,41 @@ def test_rotated_item_keeps_pivot_in_multi_stretch(qapp, tmp_path):
         dialog.close()
 
 
+def test_multi_stretch_uses_rounded_ratio_for_rotated_item(qapp, tmp_path):
+    from PySide6.QtCore import Qt as QtCore
+
+    dialog = make_dialog(tmp_path)
+    try:
+        a, b = dialog.items[0], dialog.items[1]
+        a.stretch_x = 10
+        b.stretch_x = 10
+        b.rotation = 45
+        b.dx += 200
+        a.update_pixmap()
+        b.update_pixmap()
+        b._place()
+        a.setSelected(True)
+        b.setSelected(True)
+        box = dialog.scene.transform_box
+        box.refresh()
+        union = box._rect_item.rect()
+        before = dialog.scene._item_scene_rect(b)
+        start = QPointF(union.right(), union.center().y())
+        box.start("stretch", "e", start)
+        box.update(
+            start + QPointF(union.width() * 0.16, 0),
+            QtCore.KeyboardModifier.NoModifier,
+        )
+        box.commit()
+        assert b.stretch_x == 12
+        after = dialog.scene._item_scene_rect(b)
+        expected_left = union.left() + (before.left() - union.left()) * 1.2
+        assert abs(after.left() - expected_left) <= 1
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
 def test_grid_snap_leaves_aligned_box_still(qapp, tmp_path):
     from editor import SnapEngine
 
@@ -3944,6 +4035,32 @@ def test_zoom_entry_commits_invalid_text_on_enter(qapp, tmp_path):
         dialog.help_btn.setFocus()
         qapp.processEvents()
         assert dialog.view.transform().m11() == ZOOM_SCALES[11]
+    finally:
+        dialog._dirty = False
+        dialog.close()
+
+
+def test_zoom_entry_bounds_long_input_and_clamps_without_overflow(qapp, tmp_path):
+    from editor import ZOOM_SCALES
+
+    dialog = make_dialog(tmp_path)
+    try:
+        entry = dialog.zoom_entry
+        metrics = entry.fontMetrics()
+        max_text = str(round(ZOOM_SCALES[-1] * 100))
+        assert entry.maxLength() == len(max_text)
+        entry.setText("9" * 400)
+        assert entry.text() == "9" * len(max_text)
+        assert entry.minimumWidth() == max(
+            metrics.horizontalAdvance("100"), metrics.horizontalAdvance(max_text)
+        ) + 20
+        entry._commit()
+        assert dialog.view.transform().m11() == ZOOM_SCALES[-1]
+        assert entry.text() == max_text
+        entry.setText("-" + "9" * 400)
+        entry._commit()
+        assert dialog.view.transform().m11() == ZOOM_SCALES[0]
+        assert entry.text() == str(round(ZOOM_SCALES[0] * 100))
     finally:
         dialog._dirty = False
         dialog.close()
