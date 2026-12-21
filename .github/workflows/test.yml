@@ -28,6 +28,7 @@ on:
 jobs:
   python:
     name: Python (${{ matrix.os }})
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +76,8 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           MSFR_REQUIRE_NATIVE: "1"
-        run: uv run --frozen --no-sync python -m pytest -q
+          PYTHONUNBUFFERED: "1"
+        run: uv run --frozen --no-sync python -m pytest -v -o faulthandler_timeout=120
 
       - name: Ruff
         run: uv run --frozen --no-sync python -m ruff check Src Tests Tools
@@ -97,6 +99,7 @@ jobs:
   pure-rotation:
     name: Pure Python rotation fallback
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
